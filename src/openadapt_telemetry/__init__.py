@@ -6,8 +6,7 @@ using GlitchTip/Sentry SDK for error tracking and performance monitoring.
 Features:
 - Error reports to GlitchTip or Sentry, filtered before sending
 - Usage events to PostHog
-- One opt-out rule for both (DO_NOT_TRACK, OPENADAPT_TELEMETRY_ENABLED,
-  [tool.openadapt] in pyproject.toml, or the config file)
+- One policy for both, with the effective setting available from telemetry_status()
 - CI/dev mode detection for filtering internal usage
 - Decorators for tracking errors, performance, and features
 
@@ -71,9 +70,11 @@ from openadapt_telemetry.config import (
     CONFIG_FILE,
     DEFAULTS,
     TelemetryConfig,
+    delete_install_id,
     is_telemetry_allowed,
     load_config,
     save_config,
+    telemetry_status,
 )
 from openadapt_telemetry.decorators import (
     TelemetrySpan,
@@ -119,6 +120,8 @@ from openadapt_telemetry.posthog import (
 )
 from openadapt_telemetry.posthog import (
     capture_usage_event,
+    inspect_recent_events,
+    maybe_show_first_run_notice,
 )
 from openadapt_telemetry.privacy import (
     PII_DENYLIST,
@@ -149,9 +152,11 @@ __all__ = [
     "is_running_from_executable",
     # Config
     "TelemetryConfig",
+    "delete_install_id",
     "is_telemetry_allowed",
     "load_config",
     "save_config",
+    "telemetry_status",
     "CONFIG_DIR",
     "CONFIG_FILE",
     "DEFAULTS",
@@ -215,4 +220,6 @@ __all__ = [
     # PostHog usage events
     "capture_posthog_event",
     "capture_usage_event",
+    "inspect_recent_events",
+    "maybe_show_first_run_notice",
 ]

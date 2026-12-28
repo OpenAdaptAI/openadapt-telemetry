@@ -213,7 +213,7 @@ COMMANDS = frozenset(
     export import upload download list show inspect run create edit compile verify wrap flow
     workflow workflows demo demos recordings desktop tray commons evals eval evaluate benchmark
     ml train predict test cloud login logout status config init install update doctor version
-    help search publish submit validate other
+    help search publish submit telemetry validate other
 """.split()
 )
 FLAGS = frozenset(

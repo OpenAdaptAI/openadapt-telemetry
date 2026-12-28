@@ -8,21 +8,34 @@ import math
 import os
 import queue
 import re
+import sys
+import tempfile
 import threading
 import time
 import urllib.request
+from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
+from . import config
 from ._schema import USAGE_EVENTS, Surface
-from .client import is_ci_environment
-from .config import cohort_properties, collection_allowed, is_telemetry_allowed
+from .config import cohort_properties, collection_allowed
 from .environment import environment_properties
 from .privacy import sanitize_properties, scrub_string
 
 DEFAULT_POSTHOG_HOST = "https://us.i.posthog.com"
 DEFAULT_POSTHOG_PROJECT_API_KEY = "phc_935iWKc6O7u6DCp2eFAmK5WmCwv35QXMa6LulTJ3uqh"
-DISTINCT_ID_FILE = Path.home() / ".openadapt" / "telemetry_distinct_id"
+DISTINCT_ID_FILE = config.OPENADAPT_DIR / "telemetry_distinct_id"
+RECENT_LIMIT = 20
+FIRST_RUN_NOTICE = (
+    "OpenAdapt collects anonymous usage counts (command names, OS, Python version, exit code) "
+    "to fix bugs and guide development.\n"
+    "No screenshots, typed text, file paths, window titles, or arguments are ever collected.\n"
+    "Inspect payloads: openadapt telemetry inspect | Disable: openadapt telemetry off "
+    "(or DO_NOT_TRACK=1)\n"
+    "Details: https://openadapt.ai/telemetry"
+)
 QUEUE_MAXSIZE = 2048
 BATCH_SIZE = 50
 BATCH_INTERVAL = 0.05
@@ -32,25 +45,91 @@ _event_queue: _Queue | None = None
 _worker_lock = threading.Lock()
 
 
-def _is_truthy(raw: str | None) -> bool:
-    return str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _ci_allowed() -> bool:
-    return (
-        not is_ci_environment()
-        or _is_truthy(os.getenv("OPENADAPT_TELEMETRY_IN_CI"))
-        or _is_truthy(os.getenv("OPENADAPT_TELEMETRY_ENABLED"))
-    )
-
-
-def _usage_enabled() -> bool:
-    """Legacy configuration probe. Capture and delivery also check file opt-outs."""
-    return _ci_allowed() and is_telemetry_allowed()
-
-
 def _can_send() -> bool:
-    return _ci_allowed() and collection_allowed("feature_usage")
+    return collection_allowed("feature_usage")
+
+
+def maybe_show_first_run_notice(quiet: bool = False) -> None:
+    """Call from an interactive CLI after parsing options. Never print on import."""
+    if quiet or sys.stderr is None:
+        return
+    args = sys.argv[1:]
+    if "--quiet" in args or "--json" in args or args[:1] == ["telemetry"]:
+        return
+    try:
+        if not sys.stderr.isatty() or not _can_send():
+            return
+        marker = config.OPENADAPT_DIR / "telemetry_notice_shown"
+        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Exclusive creation lets only one of two concurrent CLIs print the notice.
+        marker.touch(mode=0o600, exist_ok=False)
+        print(FIRST_RUN_NOTICE, file=sys.stderr)
+    except (OSError, ValueError):
+        return
+
+
+def inspect_recent_events(limit: int = 10) -> list[dict[str, Any]]:
+    """Read the last PostHog events in send order, even when collection is off."""
+    if limit <= 0:
+        return []
+    recent: deque[dict[str, Any]] = deque(maxlen=min(limit, RECENT_LIMIT))
+    try:
+        with (config.OPENADAPT_DIR / "telemetry_recent.jsonl").open("rb") as handle:
+            for line in handle:
+                try:
+                    event = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(event, dict):
+                    event.pop("api_key", None)
+                    recent.append(event)
+    except OSError:
+        return []
+    return list(recent)
+
+
+@contextmanager
+def _history_lock(directory: Path) -> Iterator[None]:
+    """Serialize writers across processes. The JSONL file itself gets replaced."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        flags = os.O_CREAT | os.O_RDWR | os.O_TEMPORARY
+        fd = os.open(directory / "telemetry_recent.lock", flags, 0o600)
+        with os.fdopen(fd, "r+b") as lock:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            yield
+    else:
+        import fcntl
+
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+
+def _record_recent_events(events: list[dict[str, Any]]) -> None:
+    """Save only wire events. The enclosing request contains the project key."""
+    path = config.OPENADAPT_DIR / "telemetry_recent.jsonl"
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with _history_lock(path.parent):
+            recent = inspect_recent_events(RECENT_LIMIT - len(events)) + events[-RECENT_LIMIT:]
+            # Publish a complete, private (0600) snapshot for concurrent readers.
+            temp = tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, delete=False
+            )
+            try:
+                with temp:
+                    for event in recent:
+                        temp.write(json.dumps(event, allow_nan=False) + "\n")
+                os.replace(temp.name, path)
+            finally:
+                Path(temp.name).unlink(missing_ok=True)
+    except (OSError, ValueError, RecursionError):
+        pass
 
 
 def _base_properties(package_name: str) -> dict[str, Any]:
@@ -102,12 +181,16 @@ def _timeout() -> float:
 def _send_payload(batch: list[dict[str, Any]]) -> None:
     """Make one HTTPS request. Recheck opt-outs after queueing, including at exit."""
     host = os.getenv("OPENADAPT_POSTHOG_HOST", DEFAULT_POSTHOG_HOST).rstrip("/")
-    token = os.getenv("OPENADAPT_POSTHOG_PROJECT_API_KEY", DEFAULT_POSTHOG_PROJECT_API_KEY)
+    token = os.getenv(
+        "OPENADAPT_POSTHOG_PROJECT_API_KEY",
+        os.getenv("OPENADAPT_POSTHOG_KEY", DEFAULT_POSTHOG_PROJECT_API_KEY),
+    )
     if not re.fullmatch(r"https://[a-zA-Z0-9.-]+[a-zA-Z](?::[0-9]{1,5})?", host):
         return
     if not re.fullmatch(r"phc_[a-zA-Z0-9_-]{1,124}", token):
         return
-    body = {"api_key": token, "batch": [_wire_event(payload) for payload in batch]}
+    events = [_wire_event(payload) for payload in batch]
+    body = {"api_key": token, "batch": events}
     req = urllib.request.Request(
         f"{host}/batch/",
         data=json.dumps(body, allow_nan=False).encode("utf-8"),
@@ -115,8 +198,11 @@ def _send_payload(batch: list[dict[str, Any]]) -> None:
         method="POST",
     )
     if _can_send():
-        with urllib.request.urlopen(req, timeout=_timeout()):
-            pass
+        try:
+            with urllib.request.urlopen(req, timeout=_timeout()):
+                pass
+        finally:
+            _record_recent_events(events)
 
 
 def _worker_loop(pending: _Queue) -> None:

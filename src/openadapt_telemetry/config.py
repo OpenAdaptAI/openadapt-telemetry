@@ -1,14 +1,4 @@
-"""Configuration management for OpenAdapt telemetry.
-
-This module handles configuration from environment variables, config files,
-and package defaults following the priority order:
-1. Environment variables (highest priority)
-2. Configuration file (~/.config/openadapt/telemetry.json)
-3. Package defaults (lowest priority)
-
-Whether telemetry runs at all is decided by :func:`is_telemetry_allowed`, which
-also honors ``[tool.openadapt] telemetry = false`` in the nearest pyproject.toml.
-"""
+"""Shared telemetry policy, client settings, and installation state."""
 
 from __future__ import annotations
 
@@ -23,7 +13,12 @@ import uuid
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 # Default configuration values
 DEFAULTS = {
@@ -43,6 +38,8 @@ DEFAULTS = {
 # Config file location
 CONFIG_DIR = Path.home() / ".config" / "openadapt"
 CONFIG_FILE = CONFIG_DIR / "telemetry.json"
+OPENADAPT_DIR = Path.home() / ".openadapt"
+INSTALL_ID_FILE = OPENADAPT_DIR / "telemetry_id"
 _INVALID_ANON_SALT_WARNED = False
 
 
@@ -79,6 +76,29 @@ def _parse_bool(value: str) -> bool:
     return value.strip().lower() in ("true", "1", "yes", "on")
 
 
+def _policy_path() -> Path:
+    override = os.getenv("OPENADAPT_POLICY_TOML")
+    if override:
+        return Path(override)
+    if sys.platform == "darwin":
+        return Path("/Library/Application Support/OpenAdapt/policy.toml")
+    if sys.platform == "win32":
+        return Path(os.getenv("ProgramData", r"C:\ProgramData")) / "OpenAdapt" / "policy.toml"
+    return Path("/etc/openadapt/policy.toml")
+
+
+def _privacy_opts_out(path: Path) -> bool:
+    """A missing policy has no effect. An unreadable policy blocks collection."""
+    try:
+        with path.open("rb") as handle:
+            privacy = tomllib.load(handle).get("privacy", {})
+        return not isinstance(privacy, dict) or privacy.get("usage_stats") == "off"
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, RecursionError):
+        return True
+
+
 def _pyproject_opts_out() -> bool:
     """Return True when the nearest pyproject.toml turns telemetry off.
 
@@ -92,12 +112,8 @@ def _pyproject_opts_out() -> bool:
     works in the repository.
     """
     try:
-        if sys.version_info >= (3, 11):
-            import tomllib
-        else:
-            import tomli as tomllib
         cwd = Path.cwd()
-    except (ImportError, OSError):
+    except OSError:
         return True
 
     for parent in [cwd, *cwd.parents]:
@@ -124,31 +140,56 @@ def _file_opts_out(file_config: dict[str, Any]) -> bool:
     return False
 
 
-def _environment_decision() -> bool | None:
+class TelemetryStatus(NamedTuple):
+    """The global collection setting and the rule that decided it."""
+
+    enabled: bool
+    source: str
+
+
+def _environment_decision() -> TelemetryStatus | None:
     if _parse_bool(os.getenv("DO_NOT_TRACK", "")):
-        return False
-    explicit = os.getenv("OPENADAPT_TELEMETRY_ENABLED", "").strip()
-    return _parse_bool(explicit) if explicit else None
+        return TelemetryStatus(False, "env:DO_NOT_TRACK")
+    enable = None
+    for name in ("OPENADAPT_TELEMETRY", "OPENADAPT_TELEMETRY_ENABLED"):
+        value = os.getenv(name, "").strip().lower()
+        if value in ("0", "false", "no", "off"):
+            return TelemetryStatus(False, f"env:{name}")
+        if enable is None and _parse_bool(value):
+            enable = TelemetryStatus(True, f"env:{name}")
+    return enable
 
 
-def is_telemetry_allowed() -> bool:
-    """Read the legacy enabled setting. Delivery also checks file opt-outs.
+def _resolve_telemetry(settings: dict[str, Any] | None = None) -> TelemetryStatus:
+    from .client import is_ci_environment
 
-    In order of precedence:
-
-    1. ``DO_NOT_TRACK`` set to ``1``, ``true``, ``yes`` or ``on`` turns telemetry off.
-    2. ``OPENADAPT_TELEMETRY_ENABLED``, when set, decides.
-    3. ``[tool.openadapt] telemetry = false`` in the nearest pyproject.toml turns it off.
-    4. ``"enabled": false`` in ~/.config/openadapt/telemetry.json turns it off.
-
-    Otherwise telemetry is allowed.
-    """
+    if _privacy_opts_out(_policy_path()):
+        return TelemetryStatus(False, "mdm_policy")
     decision = _environment_decision()
     if decision is not None:
         return decision
     if _pyproject_opts_out():
-        return False
-    return not _file_opts_out(_load_config_file())
+        return TelemetryStatus(False, "pyproject.toml")
+    override = os.getenv("OPENADAPT_CONFIG_TOML")
+    if _privacy_opts_out(Path(override) if override else OPENADAPT_DIR / "config.toml"):
+        return TelemetryStatus(False, "config.toml")
+    if settings is None:
+        settings = _load_config_file(fail_closed=True)
+    if _file_opts_out(settings):
+        return TelemetryStatus(False, "telemetry.json")
+    if is_ci_environment() and os.getenv("OPENADAPT_TELEMETRY_IN_CI") != "1":
+        return TelemetryStatus(False, "ci")
+    return TelemetryStatus(True, "default")
+
+
+def telemetry_status() -> TelemetryStatus:
+    """Return (enabled, source) without creating an install ID or sending an event."""
+    return _resolve_telemetry()
+
+
+def is_telemetry_allowed() -> bool:
+    """Check the current global policy for all telemetry channels."""
+    return telemetry_status().enabled
 
 
 def _load_config_file(*, fail_closed: bool = False) -> dict[str, Any]:
@@ -160,7 +201,7 @@ def _load_config_file(*, fail_closed: bool = False) -> dict[str, Any]:
             return data if isinstance(data, dict) else fallback
     except FileNotFoundError:
         return {}
-    except (ValueError, OSError):
+    except (ValueError, OSError, RecursionError):
         return fallback
 
 
@@ -168,14 +209,9 @@ def _get_env_config() -> dict[str, Any]:
     """Get configuration from environment variables."""
     config: dict[str, Any] = {}
 
-    # Package-specific toggle
-    enabled_env = os.getenv("OPENADAPT_TELEMETRY_ENABLED", "")
-    if enabled_env:
-        config["enabled"] = _parse_bool(enabled_env)
-
-    # Universal opt-out (DO_NOT_TRACK standard) always wins.
-    if _parse_bool(os.getenv("DO_NOT_TRACK", "")):
-        config["enabled"] = False
+    decision = _environment_decision()
+    if decision is not None:
+        config["enabled"] = decision.enabled
 
     # Internal/developer flags
     if os.getenv("OPENADAPT_INTERNAL", "").lower() in ("true", "1", "yes"):
@@ -275,29 +311,19 @@ def get_or_create_anon_salt() -> str:
 
 
 def load_config() -> TelemetryConfig:
-    """Load telemetry configuration from all sources.
-
-    Priority order (highest to lowest):
-    1. Environment variables
-    2. Configuration file
-    3. Package defaults
-
-    Returns:
-        TelemetryConfig: The merged configuration.
-    """
+    """Merge client settings and apply the global collection policy."""
     # Start with defaults
     merged: dict[str, Any] = dict(DEFAULTS)
 
     # Layer in config file
-    file_config = _load_config_file()
+    file_config = _load_config_file(fail_closed=True)
     merged.update({k: v for k, v in file_config.items() if k in DEFAULTS})
 
     # Layer in environment variables (highest priority)
     env_config = _get_env_config()
     merged.update(env_config)
 
-    # One opt-out rule for every telemetry path (see is_telemetry_allowed).
-    merged["enabled"] = is_telemetry_allowed()
+    merged["enabled"] = _resolve_telemetry(file_config).enabled
 
     # Remove None values for fields that should use defaults
     config_dict = {k: v for k, v in merged.items() if v is not None or k in {"dsn", "anon_salt"}}
@@ -331,9 +357,6 @@ def save_config(config: TelemetryConfig) -> None:
         json.dump(config_dict, f, indent=2)
 
 
-INSTALL_ID_FILE = Path.home() / ".openadapt" / "telemetry_id"
-
-
 @dataclass(frozen=True)
 class _Install:
     install_id: str
@@ -346,7 +369,7 @@ def _read_install(path: Path) -> _Install | None:
         with path.open("rb") as handle:
             value = handle.read(40).strip().decode("ascii")
             parsed = uuid.UUID(value)
-            if parsed.version == 4 and str(parsed) == value:
+            if parsed.hex == value or (parsed.version == 4 and str(parsed) == value.lower()):
                 return _Install(value, os.fstat(handle.fileno()).st_mtime, False)
     except (FileNotFoundError, ValueError):
         pass
@@ -399,6 +422,17 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_after_fork)
 
 
+def delete_install_id() -> None:
+    """Forget the cached install and remove its files, including the migration source."""
+    global _install, _install_path
+    with _install_lock:
+        _install = _install_path = None
+        # Leaving the legacy ID in place would restore it on the next capture.
+        INSTALL_ID_FILE.with_name("telemetry_distinct_id").unlink(missing_ok=True)
+        INSTALL_ID_FILE.unlink(missing_ok=True)
+        INSTALL_ID_FILE.with_name("telemetry_created_at").unlink(missing_ok=True)
+
+
 def cohort_properties() -> dict[str, Any]:
     """Read only after consent. File mtime records creation and never goes on the wire."""
     global _install, _install_path
@@ -418,11 +452,7 @@ def cohort_properties() -> dict[str, Any]:
 def collection_allowed(channel: str) -> bool:
     """Check opt-outs again at delivery, including changes since initialization."""
     try:
-        # An explicit enable still configures the legacy client in CI, but
-        # never authorizes delivery against a project's or user's opt-out.
-        if _environment_decision() is False or _pyproject_opts_out():
-            return False
         settings = _load_config_file(fail_closed=True)
-        return not _file_opts_out(settings) and _parse_bool(str(settings.get(channel, True)))
+        return _resolve_telemetry(settings).enabled and _parse_bool(str(settings.get(channel, True)))
     except Exception:
         return False

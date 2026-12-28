@@ -5,9 +5,11 @@
 [![PyPI version](https://img.shields.io/pypi/v/openadapt-telemetry.svg)](https://pypi.org/project/openadapt-telemetry/)
 [![Downloads](https://img.shields.io/pypi/dm/openadapt-telemetry.svg)](https://pypi.org/project/openadapt-telemetry/)
 
-OpenAdapt Python packages use this SDK to count product events and report
-errors. Set `DO_NOT_TRACK=1` to turn off both. See [what leaves the device](#what-leaves-the-device)
-or the [event dictionary](docs/EVENTS.md) for the exact fields.
+OpenAdapt Python packages use this SDK to count usage and report errors.
+Anonymous usage counts are on by default outside CI. Error reports require
+a DSN. Set `DO_NOT_TRACK=1` or `OPENADAPT_TELEMETRY=0` to turn off both.
+See [what leaves the device](#what-leaves-the-device) or the
+[event dictionary](docs/EVENTS.md) for the exact fields.
 
 ## Send a usage event
 
@@ -72,17 +74,50 @@ normal exit. A full queue, a network error, or a forced exit can lose events.
 
 ## Turn it off
 
-| Where | Setting |
-| --- | --- |
-| Environment | `DO_NOT_TRACK=1` (also `true`, `yes`, or `on`) |
-| Environment | `OPENADAPT_TELEMETRY_ENABLED=false` |
-| Nearest `pyproject.toml` at or above the working directory | `telemetry = false` under `[tool.openadapt]` |
-| `~/.config/openadapt/telemetry.json` | `{"enabled": false}` |
+For a persistent opt-out, add this setting to `~/.openadapt/config.toml`.
 
-The SDK rechecks these settings before delivery. You can also disable
-`feature_usage`, `error_tracking`, or `performance_tracking` separately in
-the JSON file. Usage events stay off in CI unless you enable them with
-`OPENADAPT_TELEMETRY_IN_CI=true` or `OPENADAPT_TELEMETRY_ENABLED=true`.
+```toml
+[privacy]
+usage_stats = "off"
+```
+
+The SDK checks these rules in order before sending. The first match wins.
+
+| Priority | Rule | Result |
+| --- | --- | --- |
+| 1 | A [machine policy](docs/COMPLIANCE.md#opt-outs) sets `usage_stats = "off"` | Off |
+| 2 | `DO_NOT_TRACK=1`, `OPENADAPT_TELEMETRY=0`, or `OPENADAPT_TELEMETRY_ENABLED=false` | Off |
+| 3 | `OPENADAPT_TELEMETRY=1` or `OPENADAPT_TELEMETRY_ENABLED=true` | On |
+| 4 | The nearest `pyproject.toml` at or above the working directory sets `telemetry = false` under `[tool.openadapt]` | Off |
+| 5 | `~/.openadapt/config.toml` sets the opt-out above or `~/.config/openadapt/telemetry.json` sets `"enabled": false` | Off |
+| 6 | The process runs in CI without `OPENADAPT_TELEMETRY_IN_CI=1` | Off |
+| 7 | No rule matches | On |
+
+The switches in rules 2 and 3 accept `1`, `true`, `yes`, or `on` and `0`,
+`false`, `no`, or `off`, in any case. The CI override requires `1`.
+The JSON file also lets you disable
+`feature_usage`, `error_tracking`, or `performance_tracking` separately.
+
+## Check the setting and inspect events
+
+```python
+from openadapt_telemetry import inspect_recent_events, telemetry_status
+
+enabled, source = telemetry_status()
+print(enabled, source)
+for event in inspect_recent_events(limit=10):
+    print(event)
+```
+
+Both calls work offline and leave the install ID alone. The SDK keeps the
+last 20 PostHog events in `~/.openadapt/telemetry_recent.jsonl` without the
+project key. The file includes install and session IDs for usage events.
+Call `delete_install_id()` to reset the local ID. Delete the history file
+separately to clear those copies.
+
+CLI authors can call `maybe_show_first_run_notice(quiet=quiet)` after parsing
+options. The notice appears once on interactive stderr when usage counts
+are on. Skip the call for JSON output and `openadapt telemetry` commands.
 
 ## What leaves the device
 
@@ -160,18 +195,19 @@ the `track_performance` transaction it runs in. Outside one, it sends nothing.
 ## Configuration
 
 Environment variables override the JSON settings for the DSN, environment,
-and sample rates. File opt-outs still block delivery.
+and sample rates. For collection settings, see [Turn it off](#turn-it-off).
 
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `DO_NOT_TRACK` | unset | `1`, `true`, `yes` or `on` turns off all telemetry |
-| `OPENADAPT_TELEMETRY_ENABLED` | unset (on) | `false` turns telemetry off |
+| `OPENADAPT_TELEMETRY`, `OPENADAPT_TELEMETRY_ENABLED` | unset | Override project and user settings |
+| `OPENADAPT_POLICY_TOML`, `OPENADAPT_CONFIG_TOML` | platform paths | Override the machine and user TOML paths for testing |
 | `OPENADAPT_TELEMETRY_DSN` | none | GlitchTip or Sentry DSN for error reports |
 | `OPENADAPT_TELEMETRY_ENVIRONMENT` | `production` | Environment name on error reports |
 | `OPENADAPT_TELEMETRY_SAMPLE_RATE` | `1.0` | Share of errors sent (0.0 to 1.0) |
 | `OPENADAPT_TELEMETRY_TRACES_SAMPLE_RATE` | `0.01` | Share of performance transactions sent |
-| `OPENADAPT_TELEMETRY_IN_CI` | `false` | Send usage events from CI |
-| `OPENADAPT_POSTHOG_PROJECT_API_KEY` | OpenAdapt's project | PostHog project token (`phc_...`) for usage events |
+| `OPENADAPT_TELEMETRY_IN_CI` | `0` | Set to `1` to skip the CI rule |
+| `OPENADAPT_POSTHOG_PROJECT_API_KEY`, `OPENADAPT_POSTHOG_KEY` | OpenAdapt's project | PostHog project token (`phc_...`). The first variable takes priority. |
 | `OPENADAPT_POSTHOG_HOST` | `https://us.i.posthog.com` | PostHog ingestion host |
 | `OPENADAPT_TELEMETRY_TIMEOUT_SECONDS` | `3.0` | Shorten the PostHog timeout in seconds |
 | `OPENADAPT_INTERNAL`, `OPENADAPT_DEV` | `false` | Tag error reports as internal |

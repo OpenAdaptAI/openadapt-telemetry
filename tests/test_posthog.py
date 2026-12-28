@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import os
+import stat
+import sys
 from unittest.mock import patch
 
+import pytest
+
 import openadapt_telemetry.posthog as posthog
+from openadapt_telemetry import config, maybe_show_first_run_notice
 
 
 class _CaptureQueue:
@@ -14,6 +19,44 @@ class _CaptureQueue:
 
     def put_nowait(self, payload):  # noqa: ANN001
         self.payload = payload
+
+
+def test_first_run_notice_exactly_once(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["openadapt", "run"])
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    maybe_show_first_run_notice()
+    maybe_show_first_run_notice()
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == (
+        "OpenAdapt collects anonymous usage counts (command names, OS, Python version, "
+        "exit code) to fix bugs and guide development.\n"
+        "No screenshots, typed text, file paths, window titles, or arguments are ever collected.\n"
+        "Inspect payloads: openadapt telemetry inspect | Disable: openadapt telemetry off "
+        "(or DO_NOT_TRACK=1)\n"
+        "Details: https://openadapt.ai/telemetry\n"
+    )
+    marker = config.OPENADAPT_DIR / "telemetry_notice_shown"
+    assert marker.is_file()
+    if os.name == "posix":
+        assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+    assert not config.INSTALL_ID_FILE.exists()
+
+
+@pytest.mark.parametrize(
+    "reason", ["quiet", "pipe", "opt_out", "feature_usage", "--quiet", "--json", "telemetry"]
+)
+def test_suppressed_notice_leaves_first_run_available(monkeypatch, capsys, reason):
+    monkeypatch.setattr(sys, "argv", ["openadapt", reason])
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: reason != "pipe")
+    if reason == "opt_out":
+        monkeypatch.setenv("OPENADAPT_TELEMETRY", "0")
+    if reason == "feature_usage":
+        config.CONFIG_DIR.mkdir(parents=True)
+        config.CONFIG_FILE.write_text('{"feature_usage": false}')
+    maybe_show_first_run_notice(quiet=reason == "quiet")
+    assert capsys.readouterr() == ("", "")
+    assert not config.OPENADAPT_DIR.exists()
 
 
 def test_capture_event_respects_do_not_track() -> None:
@@ -34,7 +77,7 @@ def test_capture_event_enabled_in_ci_with_override() -> None:
         os.environ,
         {
             "CI": "1",
-            "OPENADAPT_TELEMETRY_IN_CI": "true",
+            "OPENADAPT_TELEMETRY_IN_CI": "1",
             "OPENADAPT_TELEMETRY_DISTINCT_ID": "test-id",
         },
         clear=False,

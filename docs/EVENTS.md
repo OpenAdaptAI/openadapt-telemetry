@@ -15,7 +15,7 @@ top-level timestamp. Failure signals omit the four cohort fields.
 
 | Field | Meaning |
 | --- | --- |
-| `install_id` | Random UUID4 shared across Python packages in one home directory. Stored in `~/.openadapt/telemetry_id`. |
+| `install_id` | Shared ID from `~/.openadapt/telemetry_id`. The SDK preserves the stored form, either a hyphenated UUID4 or 32 lowercase hexadecimal digits. |
 | `session_id` | Random UUID4 for this process. A fork starts a new session. |
 | `days_since_install` | Whole 24-hour periods since ID creation, floored at zero. The file modification time supplies the local `install_created_at` and stays on the device. |
 | `is_first_run` | True for every event in the process that created the ID. On a read-only home each process starts fresh. |
@@ -158,7 +158,7 @@ objects, nested data, and unrecognized strings are discarded.
   `flow`, `help`, `import`, `init`, `inspect`, `install`, `list`, `login`,
   `logout`, `ml`, `oa`, `openadapt`, `other`, `pause`, `predict`, `publish`,
   `record`, `recorder`, `recordings`, `replay`, `resume`, `run`, `search`, `show`,
-  `start`, `status`, `stop`, `submit`, `test`, `train`, `tray`, `update`,
+  `start`, `status`, `stop`, `submit`, `telemetry`, `test`, `train`, `tray`, `update`,
   `upload`, `validate`, `verify`, `version`, `workflow`, `workflows`, `wrap`.
 - `error_class` or `error_type` accepts `AssertionError`, `AttributeError`,
   `BaseException`, `BrokenPipeError`, `CalledProcessError`, `CancelledError`,
@@ -289,21 +289,30 @@ batch, and makes one attempt with a three-second network timeout.
 `get_telemetry().flush()` and the PostHog exit hook wait up to two seconds
 by default. The daemon can exit with unsent events.
 
-- `DO_NOT_TRACK=1` always disables collection. The values `true`, `yes`,
-  and `on` also work, in any case.
-- `OPENADAPT_TELEMETRY_ENABLED=false` disables collection. An empty value
-  leaves the default in place.
-- Set `telemetry = false` in `[tool.openadapt]` in the nearest
-  `pyproject.toml` or set `"enabled": false` in
-  `~/.config/openadapt/telemetry.json`. Either blocks delivery. The legacy
-  `is_telemetry_allowed()` configuration probe can return true with an
-  explicit environment enable. The sender still checks both files.
-- Set `feature_usage` to false in the JSON file to disable PostHog, failure
-  signals, and Sentry feature events. Set `error_tracking` or
-  `performance_tracking` to false to disable error reports or transactions.
-- CI disables PostHog unless `OPENADAPT_TELEMETRY_IN_CI=true` or
-  `OPENADAPT_TELEMETRY_ENABLED=true`. Sentry needs a DSN. Its default error
-  and transaction sampling rates are 100% and 1%.
+`inspect_recent_events(limit=10)` returns the most recent PostHog entries
+in send order, up to 20. It reads `~/.openadapt/telemetry_recent.jsonl`
+without making a request. Each entry matches one item in `batch`. The
+project key stays out of the file. An entry records an attempt even if the
+network request failed.
+
+`telemetry_status()` returns `(enabled, source)` for the global setting.
+The [first matching rule](../README.md#turn-it-off) supplies the source.
+
+| Source | Decision |
+| --- | --- |
+| `mdm_policy` | Machine policy disables collection. |
+| `env:DO_NOT_TRACK` | The environment disables collection. |
+| `env:OPENADAPT_TELEMETRY`, `env:OPENADAPT_TELEMETRY_ENABLED` | The named variable enables or disables collection. A disable wins. |
+| `pyproject.toml` | The nearest project file disables collection. |
+| `config.toml`, `telemetry.json` | The named user file disables collection. |
+| `ci` | CI disables both transports. |
+| `default` | Collection is on. |
+
+Set `feature_usage` to false in `~/.config/openadapt/telemetry.json` to
+disable PostHog, failure signals, and Sentry feature events. Set
+`error_tracking` or `performance_tracking` to false to disable error reports
+or transactions. Sentry needs a DSN. Its default error and transaction
+sampling rates are 100% and 1%.
 
 The SDK never includes screenshots, key values, raw paths, window titles,
 IP addresses, emails, URLs, tokens from application data, or free text in

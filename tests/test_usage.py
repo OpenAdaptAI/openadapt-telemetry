@@ -19,7 +19,6 @@ from openadapt_telemetry import _schema, config, posthog
 
 @pytest.fixture
 def queued(clean_env, monkeypatch):
-    monkeypatch.setenv("OPENADAPT_TELEMETRY_IN_CI", "true")
     monkeypatch.delenv("OPENADAPT_TELEMETRY_DISTINCT_ID", raising=False)
     events = []
     worker = Mock()
@@ -303,6 +302,53 @@ def test_install_age_and_new_process(queued, monkeypatch):
     assert config.cohort_properties()["days_since_install"] == 0
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0123456789abcdef0123456789abcdef",
+        "a7eb352b84cc4f20ad6a5a722f6ee019",
+        "a7eb352b-84cc-4f20-ad6a-5a722f6ee019",
+    ],
+)
+def test_reuse_install_id_verbatim_across_processes(queued, value):
+    path = config.INSTALL_ID_FILE
+    path.parent.mkdir()
+    original = value.encode("ascii") + b"\r\n"
+    path.write_bytes(original)
+    os.utime(path, (1, 1))
+    for _ in range(2):
+        assert oa.track_cli_command("telemetry", subcommand="inspect")
+        event = queued[-1]
+        assert event["properties"]["command"] == "telemetry"
+        assert event["distinct_id"] == event["properties"]["install_id"] == value
+        assert event["properties"]["days_since_install"] > 1
+        assert not event["properties"]["is_first_run"]
+        assert path.read_bytes() == original
+        assert path.stat().st_mtime == 1
+        config._after_fork()
+
+
+def test_delete_install_id_clears_files_and_cache(queued):
+    oa.delete_install_id()
+    assert not config.OPENADAPT_DIR.exists()
+    legacy = posthog.DISTINCT_ID_FILE
+    legacy.parent.mkdir()
+    previous = str(uuid.uuid4())
+    legacy.write_text(previous)
+    created = legacy.with_name("telemetry_created_at")
+    created.write_text("123")
+    assert oa.track_cli_command("run")
+    assert queued[0]["distinct_id"] == previous
+    oa.delete_install_id()
+    assert not config.INSTALL_ID_FILE.exists()
+    assert not created.exists()
+    assert not legacy.exists()
+    oa.delete_install_id()
+    assert oa.track_cli_command("run")
+    assert queued[1]["distinct_id"] != previous
+    assert queued[1]["properties"]["is_first_run"]
+
+
 def test_migrate_legacy_uuid_and_reject_corrupt_id(queued):
     path = posthog.DISTINCT_ID_FILE
     path.parent.mkdir(parents=True)
@@ -330,14 +376,20 @@ def test_ephemeral_install_when_home_unwritable(queued, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "control",
-    ["DO_NOT_TRACK", "OPENADAPT_TELEMETRY_ENABLED", "enabled", "feature_usage", "pyproject"],
+    [
+        "DO_NOT_TRACK",
+        "OPENADAPT_TELEMETRY",
+        "OPENADAPT_TELEMETRY_ENABLED",
+        "enabled",
+        "feature_usage",
+        "pyproject",
+    ],
 )
 def test_runtime_opt_out_before_creating_install(queued, tmp_path, monkeypatch, control):
     client = oa.TelemetryClient()
     if control == "pyproject":
         monkeypatch.chdir(tmp_path)
         Path("pyproject.toml").write_text("[tool.openadapt]\ntelemetry=false\n")
-        monkeypatch.setenv("OPENADAPT_TELEMETRY_ENABLED", "true")
     elif control in ("enabled", "feature_usage"):
         config.CONFIG_DIR.mkdir(parents=True)
         config.CONFIG_FILE.write_text(json.dumps({control: False}))

@@ -7,10 +7,27 @@ gives the rules the code applies, so a reviewer can check them against
 
 ## Opt-outs
 
-`config.collection_allowed()` checks the environment, the nearest
-`pyproject.toml`, and `~/.config/openadapt/telemetry.json` before delivery.
-The [event dictionary](EVENTS.md) lists each control. Turning telemetry off
-blocks new requests. It cannot recall an HTTP request already in progress.
+To disable telemetry for a machine, set `usage_stats = "off"` under
+`[privacy]` in the policy file. The setting applies even if `locked` is
+absent. An explicit enable in the environment cannot override it.
+
+| Platform | Machine policy file |
+| --- | --- |
+| macOS | `/Library/Application Support/OpenAdapt/policy.toml` |
+| Linux | `/etc/openadapt/policy.toml` |
+| Windows | `%ProgramData%\OpenAdapt\policy.toml` |
+
+For tests, `OPENADAPT_POLICY_TOML` replaces the machine policy path and
+`OPENADAPT_CONFIG_TOML` replaces the user path, `~/.openadapt/config.toml`.
+The SDK skips missing files. An unreadable or malformed TOML file blocks
+collection when the SDK reaches that rule.
+
+`telemetry_status()`, `is_telemetry_allowed()`, and `collection_allowed()`
+use the same [priority order](../README.md#turn-it-off). When environment
+variables conflict, a disable wins. An explicit enable overrides project
+and user opt-outs and the CI default. Separate JSON settings can still
+disable individual channels. The SDK rechecks policy before delivery.
+Turning telemetry off cannot recall a request already in progress.
 
 ## Error reports
 
@@ -52,6 +69,20 @@ signature. It never uses a caller’s ID or `OPENADAPT_TELEMETRY_DISTINCT_ID`.
 The worker sends separate batches for regular events and failure signals.
 It uses HTTPS and drops failed batches without retries. See
 [delivery and controls](EVENTS.md#delivery-and-controls) for queue and timeout limits.
+
+### Local inspection
+
+The worker saves the last 20 PostHog events it attempted to send in
+`~/.openadapt/telemetry_recent.jsonl`. Each line contains one filtered event.
+The request's `api_key` stays out of the file. The history can include
+install and session IDs and remains readable after an opt-out. It excludes
+Sentry reports. To clear it, delete the file.
+
+An interactive CLI can call `maybe_show_first_run_notice()` to explain
+collection and how to opt out. The SDK creates an empty marker at
+`~/.openadapt/telemetry_notice_shown` so later runs stay quiet. Both the
+marker and history file use mode `0600` on POSIX systems. Importing the SDK
+creates neither file.
 
 ## Automation failure signals
 
@@ -96,11 +127,17 @@ Any one marks the run as internal.
 
 ## Identifiers
 
-The SDK creates a UUID4 in `~/.openadapt/telemetry_id` when an enabled event
-first needs it. It can reuse an existing canonical UUID4 and creation time
-from `~/.openadapt/telemetry_distinct_id`. To reset the install ID, stop all
-OpenAdapt processes and remove both files. Deleting the files does not
-erase reports already received. A read-only home gets an in-memory ID.
+When an enabled event first needs an ID, the SDK reads
+`~/.openadapt/telemetry_id`. It preserves both hyphenated UUID4 values and
+32-character lowercase hexadecimal IDs, including the file's modification
+time. If the ID is missing, the SDK can reuse `telemetry_distinct_id` or
+create a new UUID4. A read-only home gets an in-memory ID.
+
+To reset the ID, stop other OpenAdapt processes and call
+`openadapt_telemetry.delete_install_id()`. It clears the current process's
+cached install ID and removes `telemetry_id`, `telemetry_created_at`, and
+the legacy `telemetry_distinct_id` from `~/.openadapt/`. It leaves the
+collection setting, local event history, and previously sent reports intact.
 
 The install UUID links activity across runs. Each process has its own
 session UUID. Failure signals carry neither ID. Servers see the source IP
