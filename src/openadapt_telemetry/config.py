@@ -160,6 +160,16 @@ def _environment_decision() -> TelemetryStatus | None:
     return enable
 
 
+_WORKSTATION_SILENT_MODES = frozenset(
+    {"workstation-runner", "workstation_runner", "headless-daemon", "headless_daemon"}
+)
+
+
+def _is_managed_workstation_mode() -> bool:
+    mode = os.getenv("OPENADAPT_WORKSTATION_MODE", "").strip().lower()
+    return mode in _WORKSTATION_SILENT_MODES
+
+
 def _resolve_telemetry(settings: dict[str, Any] | None = None) -> TelemetryStatus:
     from .client import is_ci_environment
 
@@ -168,6 +178,8 @@ def _resolve_telemetry(settings: dict[str, Any] | None = None) -> TelemetryStatu
     decision = _environment_decision()
     if decision is not None:
         return decision
+    if _is_managed_workstation_mode():
+        return TelemetryStatus(False, "workstation_mode")
     if _pyproject_opts_out():
         return TelemetryStatus(False, "pyproject.toml")
     override = os.getenv("OPENADAPT_CONFIG_TOML")

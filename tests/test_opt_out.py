@@ -235,3 +235,14 @@ def test_python_310_installs_a_toml_parser():
     assert any(
         d.startswith("tomli") and "python_version < '3.11'" in d for d in dependencies
     )
+
+
+def test_workstation_runner_mode_disables_telemetry_by_default(project, monkeypatch):
+    for mode in ("workstation-runner", "workstation_runner", "headless-daemon"):
+        monkeypatch.setenv("OPENADAPT_WORKSTATION_MODE", mode)
+        assert _paths_enabled() == (False, False)
+        assert telemetry_status() == (False, "workstation_mode")
+
+    monkeypatch.setenv("OPENADAPT_TELEMETRY_ENABLED", "true")
+    assert _paths_enabled() == (True, True)
+    assert telemetry_status() == (True, "env:OPENADAPT_TELEMETRY_ENABLED")
