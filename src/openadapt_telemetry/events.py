@@ -9,9 +9,32 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional, get_args
 
-from .client import get_telemetry
+from ._schema import (
+    AgentFramework,
+    AppCategory,
+    Backend,
+    CommonsAction,
+    DesktopEvent,
+    FpsBucket,
+    HardwareClass,
+    MaturityTier,
+    Outcome,
+    Permission,
+    PermissionResult,
+    RecordingPhase,
+    Setting,
+    SizeBucket,
+    StopReason,
+    Surface,
+    Track,
+    View,
+    WorkflowKind,
+    WorkflowPhase,
+    WrapEvent,
+)
+from .privacy import classify_app_category
 
 
 class EventCategory(str, Enum):
@@ -68,6 +91,8 @@ class TelemetryEvent:
         Returns:
             Event ID if sent, None if telemetry is disabled.
         """
+        from .client import get_telemetry
+
         telemetry = get_telemetry()
 
         # Merge properties
@@ -226,12 +251,12 @@ def track_error(
 ) -> Optional[str]:
     """Track an error that occurred.
 
-    Note: For exceptions, prefer capture_exception() which includes stack traces.
-    This is for logical/business errors that aren't exceptions.
+    Use capture_exception() for exceptions. Both APIs omit free text and
+    stack frames from outgoing reports.
 
     Args:
         error_type: Type/category of the error.
-        error_message: Human-readable error message.
+        error_message: Local diagnostic text. The transport drops it.
         package_name: Package where the error occurred.
         recoverable: Whether the error is recoverable.
         **extra: Additional properties to track.
@@ -252,3 +277,228 @@ def track_error(
         },
     )
     return event.send()
+
+
+class UsageEvents:
+    """Typed usage helpers shared by standalone calls and configured clients."""
+
+    _package_name: str | None = None
+    _package_version: str | None = None
+    _surface: Surface | None = None
+
+    def _emit(
+        self,
+        name: str,
+        default_surface: Surface,
+        *,
+        surface: Surface | None = None,
+        package_name: str | None = None,
+        package_version: str | None = None,
+        **properties: Any,
+    ) -> bool:
+        from .posthog import capture_usage_event
+
+        selected = surface or self._surface or default_surface
+        if type(selected) is not str or selected not in get_args(Surface):
+            return False
+        package = package_name or self._package_name or "openadapt-" + selected.replace("_", "-")
+        version = package_version or (
+            self._package_version if package == self._package_name else None
+        )
+        return capture_usage_event(
+            name, properties, package, package_version=version, surface=selected
+        )
+
+    def track_cli_command(
+        self,
+        command: str,
+        subcommand: str | None = None,
+        flag_names: list[str] | tuple[str, ...] | None = None,
+        duration_ms: float | None = None,
+        exit_code: int | None = None,
+        error_class: str | None = None,
+        *,
+        package_name: str | None = None,
+        package_version: str | None = None,
+    ) -> bool:
+        """Report the command result without arguments, option values, or output."""
+        return self._emit(
+            "cli_command",
+            "cli",
+            command=command,
+            subcommand=subcommand,
+            flag_names=flag_names,
+            duration_ms=duration_ms,
+            exit_code=exit_code,
+            error_class=error_class,
+            package_name=package_name,
+            package_version=package_version,
+        )
+
+    def track_recording_event(
+        self,
+        phase: RecordingPhase,
+        *,
+        duration_sec: float | None = None,
+        action_count: int | None = None,
+        click_count: int | None = None,
+        key_event_count: int | None = None,
+        scroll_count: int | None = None,
+        screenshot_count: int | None = None,
+        app_category: AppCategory | None = None,
+        os_backend: Backend | None = None,
+        privacy_scrub_enabled: bool | None = None,
+        redaction_count: int | None = None,
+        capture_fps_bucket: FpsBucket | None = None,
+        drop_frame_pct: float | None = None,
+        file_size_mb_bucket: SizeBucket | None = None,
+        stop_reason: StopReason | None = None,
+        error_class: str | None = None,
+    ) -> bool:
+        """Report a recorder transition and aggregate counts only."""
+        if type(phase) is not str or phase not in get_args(RecordingPhase):
+            return False
+        return self._emit(
+            "recording_" + phase,
+            "recorder",
+            phase=phase,
+            duration_sec=duration_sec,
+            action_count=action_count,
+            click_count=click_count,
+            key_event_count=key_event_count,
+            scroll_count=scroll_count,
+            screenshot_count=screenshot_count,
+            app_category=classify_app_category(app_category) if app_category is not None else None,
+            os_backend=os_backend,
+            privacy_scrub_enabled=privacy_scrub_enabled,
+            redaction_count=redaction_count,
+            capture_fps_bucket=capture_fps_bucket,
+            drop_frame_pct=drop_frame_pct,
+            file_size_mb_bucket=file_size_mb_bucket,
+            stop_reason=stop_reason,
+            error_class=error_class,
+        )
+
+    def track_desktop_event(
+        self,
+        event: DesktopEvent,
+        *,
+        surface: Literal["desktop", "tray"] | None = None,
+        view: View | None = None,
+        onboarding_step: View | None = None,
+        step_index: int | None = None,
+        permission: Permission | None = None,
+        permission_result: PermissionResult | None = None,
+        setting: Setting | None = None,
+        update_available: bool | None = None,
+        duration_sec: float | None = None,
+        duration_ms: float | None = None,
+        outcome: Outcome | None = None,
+        error_class: str | None = None,
+    ) -> bool:
+        """Report navigation, permission, onboarding, update, or lifecycle state."""
+        if type(event) is not str or event not in get_args(DesktopEvent):
+            return False
+        if surface not in (None, "desktop", "tray"):
+            return False
+        return self._emit(
+            event,
+            "desktop",
+            surface=surface,
+            view=view,
+            onboarding_step=onboarding_step,
+            step_index=step_index,
+            permission=permission,
+            permission_result=permission_result,
+            setting=setting,
+            update_available=update_available,
+            duration_sec=duration_sec,
+            duration_ms=duration_ms,
+            outcome=outcome,
+            error_class=error_class,
+        )
+
+    def track_workflow_event(
+        self,
+        phase: WorkflowPhase,
+        workflow_kind: WorkflowKind | None = None,
+        step_count: int | None = None,
+        duration_ms: float | None = None,
+        outcome: Outcome | None = None,
+        error_class: str | None = None,
+    ) -> bool:
+        """Count workflow authoring and execution transitions."""
+        if type(phase) is not str or phase not in get_args(WorkflowPhase):
+            return False
+        return self._emit(
+            "workflow_" + phase,
+            "flow",
+            phase=phase,
+            workflow_kind=workflow_kind,
+            step_count=step_count,
+            duration_ms=duration_ms,
+            outcome=outcome,
+            error_class=error_class,
+        )
+
+    def track_wrap_event(
+        self,
+        event: WrapEvent,
+        agent_framework: AgentFramework | None = None,
+        step_count: int | None = None,
+        outcome: Outcome | None = None,
+        reopen_checked: bool | None = None,
+        latency_ms: float | None = None,
+        error_class: str | None = None,
+    ) -> bool:
+        """Count verification outcomes without evidence, tool names, or step IDs."""
+        if type(event) is not str or event not in get_args(WrapEvent):
+            return False
+        return self._emit(
+            event,
+            "wrap_sdk",
+            agent_framework=agent_framework,
+            step_count=step_count,
+            outcome=outcome,
+            reopen_checked=reopen_checked,
+            latency_ms=latency_ms,
+            error_class=error_class,
+        )
+
+    def track_commons_event(
+        self,
+        action: CommonsAction,
+        track: Track | None = None,
+        maturity_tier: MaturityTier | None = None,
+        outcome: Outcome | None = None,
+        duration_ms: float | None = None,
+        hardware_class: HardwareClass | None = None,
+        *,
+        surface: Literal["commons", "evals", "ml", "cloud"] | None = None,
+    ) -> bool:
+        """Report a Commons, evaluation, or ML action without dataset or model names."""
+        if type(action) is not str or action not in get_args(CommonsAction):
+            return False
+        if surface not in (None, "commons", "evals", "ml", "cloud"):
+            return False
+        return self._emit(
+            "commons_event",
+            "commons",
+            surface=surface,
+            action=action,
+            track=track,
+            maturity_tier=maturity_tier,
+            outcome=outcome,
+            duration_ms=duration_ms,
+            hardware_class=hardware_class,
+        )
+
+
+# Standalone helpers use the surface's package without requiring Sentry initialization.
+_defaults = UsageEvents()
+track_cli_command = _defaults.track_cli_command
+track_recording_event = _defaults.track_recording_event
+track_desktop_event = _defaults.track_desktop_event
+track_workflow_event = _defaults.track_workflow_event
+track_wrap_event = _defaults.track_wrap_event
+track_commons_event = _defaults.track_commons_event

@@ -37,7 +37,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "sentry-sdk>=2.15.0",
+    "sentry-sdk>=2.15.0,<3",
     # Reads [tool.openadapt] in pyproject.toml; Python 3.11+ has tomllib.
     "tomli>=1.1.0; python_version < '3.11'",
 ]
@@ -70,6 +70,7 @@ select = ["E", "F", "I", "W"]
 ignore = ["E501"]
 
 [tool.pytest.ini_options]
+pythonpath = ["src"]
 testpaths = ["tests"]
 markers = [
     "unit: marks tests as unit tests",

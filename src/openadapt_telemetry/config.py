@@ -15,6 +15,11 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import sys
+import tempfile
+import threading
+import time
+import uuid
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -87,26 +92,22 @@ def _pyproject_opts_out() -> bool:
     works in the repository.
     """
     try:
-        import tomllib
-    except ImportError:
-        try:
-            import tomli as tomllib  # type: ignore[no-redef]
-        except ImportError:
-            return False
-
-    try:
+        if sys.version_info >= (3, 11):
+            import tomllib
+        else:
+            import tomli as tomllib
         cwd = Path.cwd()
-    except OSError:
-        return False
+    except (ImportError, OSError):
+        return True
 
     for parent in [cwd, *cwd.parents]:
         pyproject = parent / "pyproject.toml"
         if pyproject.is_file():
             try:
                 data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+                value = data.get("tool", {}).get("openadapt", {}).get("telemetry")
             except Exception:
-                return False
-            value = data.get("tool", {}).get("openadapt", {}).get("telemetry")
+                return True
             if value is None:
                 return False
             return not _parse_bool(str(value))
@@ -116,15 +117,22 @@ def _pyproject_opts_out() -> bool:
 def _file_opts_out(file_config: dict[str, Any]) -> bool:
     """Return True when the config file sets ``"enabled"`` to a false value."""
     value = file_config.get("enabled")
-    if isinstance(value, bool):
+    if isinstance(value, (bool, int)):
         return not value
     if isinstance(value, str):
         return not _parse_bool(value)
     return False
 
 
+def _environment_decision() -> bool | None:
+    if _parse_bool(os.getenv("DO_NOT_TRACK", "")):
+        return False
+    explicit = os.getenv("OPENADAPT_TELEMETRY_ENABLED", "").strip()
+    return _parse_bool(explicit) if explicit else None
+
+
 def is_telemetry_allowed() -> bool:
-    """Apply the opt-out rule shared by error reports and usage events.
+    """Read the legacy enabled setting. Delivery also checks file opt-outs.
 
     In order of precedence:
 
@@ -135,27 +143,25 @@ def is_telemetry_allowed() -> bool:
 
     Otherwise telemetry is allowed.
     """
-    if _parse_bool(os.getenv("DO_NOT_TRACK", "")):
-        return False
-    explicit = os.getenv("OPENADAPT_TELEMETRY_ENABLED", "").strip()
-    if explicit:
-        return _parse_bool(explicit)
+    decision = _environment_decision()
+    if decision is not None:
+        return decision
     if _pyproject_opts_out():
         return False
     return not _file_opts_out(_load_config_file())
 
 
-def _load_config_file() -> dict[str, Any]:
+def _load_config_file(*, fail_closed: bool = False) -> dict[str, Any]:
     """Load configuration from file if it exists."""
-    if not CONFIG_FILE.exists():
-        return {}
-
+    fallback = {"enabled": False} if fail_closed else {}
     try:
         with open(CONFIG_FILE) as f:
             data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, OSError):
+            return data if isinstance(data, dict) else fallback
+    except FileNotFoundError:
         return {}
+    except (ValueError, OSError):
+        return fallback
 
 
 def _get_env_config() -> dict[str, Any]:
@@ -280,11 +286,11 @@ def load_config() -> TelemetryConfig:
         TelemetryConfig: The merged configuration.
     """
     # Start with defaults
-    merged = dict(DEFAULTS)
+    merged: dict[str, Any] = dict(DEFAULTS)
 
     # Layer in config file
     file_config = _load_config_file()
-    merged.update(file_config)
+    merged.update({k: v for k, v in file_config.items() if k in DEFAULTS})
 
     # Layer in environment variables (highest priority)
     env_config = _get_env_config()
@@ -323,3 +329,100 @@ def save_config(config: TelemetryConfig) -> None:
 
     with open(CONFIG_FILE, "w") as f:
         json.dump(config_dict, f, indent=2)
+
+
+INSTALL_ID_FILE = Path.home() / ".openadapt" / "telemetry_id"
+
+
+@dataclass(frozen=True)
+class _Install:
+    install_id: str
+    install_created_at: float
+    is_first_run: bool
+
+
+def _read_install(path: Path) -> _Install | None:
+    try:
+        with path.open("rb") as handle:
+            value = handle.read(40).strip().decode("ascii")
+            parsed = uuid.UUID(value)
+            if parsed.version == 4 and str(parsed) == value:
+                return _Install(value, os.fstat(handle.fileno()).st_mtime, False)
+    except (FileNotFoundError, ValueError):
+        pass
+    return None
+
+
+def _load_install(path: Path) -> _Install:
+    """Publish a complete ID atomically, even if multiple CLIs start together."""
+    try:
+        existing = _read_install(path)
+        if existing:
+            return existing
+        legacy = _read_install(path.with_name("telemetry_distinct_id"))
+        install = legacy or _Install(str(uuid.uuid4()), time.time(), True)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+            temp.write(install.install_id.encode("ascii"))
+        try:
+            created = install.install_created_at
+            os.utime(temp.name, (created, created))
+            try:
+                os.link(temp.name, path)
+            except FileExistsError:
+                winner = _read_install(path)
+                if winner:
+                    return winner
+                os.replace(temp.name, path)  # Replace a malformed ID, never transmit it.
+            return install
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+    except OSError:
+        # A read-only home still gets one stable random ID for this process.
+        return _Install(str(uuid.uuid4()), time.time(), True)
+
+
+_install_lock = threading.Lock()
+_install: _Install | None = None
+_install_path: Path | None = None
+_session_id = str(uuid.uuid4())
+
+
+def _after_fork() -> None:
+    global _install_lock, _install, _session_id
+    _install_lock = threading.Lock()
+    _install = None
+    _session_id = str(uuid.uuid4())
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
+
+
+def cohort_properties() -> dict[str, Any]:
+    """Read only after consent. File mtime records creation and never goes on the wire."""
+    global _install, _install_path
+    with _install_lock:
+        if _install is None or _install_path != INSTALL_ID_FILE:
+            _install = _load_install(INSTALL_ID_FILE)
+            _install_path = INSTALL_ID_FILE
+        install = _install
+    return {
+        "install_id": install.install_id,
+        "session_id": _session_id,
+        "days_since_install": max(0, int((time.time() - install.install_created_at) // 86400)),
+        "is_first_run": install.is_first_run,
+    }
+
+
+def collection_allowed(channel: str) -> bool:
+    """Check opt-outs again at delivery, including changes since initialization."""
+    try:
+        # An explicit enable still configures the legacy client in CI, but
+        # never authorizes delivery against a project's or user's opt-out.
+        if _environment_decision() is False or _pyproject_opts_out():
+            return False
+        settings = _load_config_file(fail_closed=True)
+        return not _file_opts_out(settings) and _parse_bool(str(settings.get(channel, True)))
+    except Exception:
+        return False

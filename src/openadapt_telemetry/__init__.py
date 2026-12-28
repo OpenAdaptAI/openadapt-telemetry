@@ -50,6 +50,15 @@ Opt-out:
     export OPENADAPT_TELEMETRY_ENABLED=false
 """
 
+from openadapt_telemetry._schema import (
+    AppCategory,
+    CommonsAction,
+    DesktopEvent,
+    RecordingPhase,
+    Surface,
+    WorkflowPhase,
+    WrapEvent,
+)
 from openadapt_telemetry.client import (
     TelemetryClient,
     get_telemetry,
@@ -68,6 +77,7 @@ from openadapt_telemetry.config import (
 )
 from openadapt_telemetry.decorators import (
     TelemetrySpan,
+    trace_cli_command,
     track_errors,
     track_feature,
     track_performance,
@@ -76,11 +86,17 @@ from openadapt_telemetry.events import (
     EventCategory,
     EventSeverity,
     TelemetryEvent,
+    track_cli_command,
     track_command,
+    track_commons_event,
+    track_desktop_event,
     track_error,
     track_operation,
+    track_recording_event,
     track_shutdown,
     track_startup,
+    track_workflow_event,
+    track_wrap_event,
 )
 from openadapt_telemetry.failure_signals import (
     FAILURE_SIGNAL_EVENT,
@@ -106,9 +122,14 @@ from openadapt_telemetry.posthog import (
 )
 from openadapt_telemetry.privacy import (
     PII_DENYLIST,
+    bucket_count,
+    bucket_duration_sec,
+    bucket_size_mb,
+    classify_app_category,
     create_before_send_filter,
     is_sensitive_key,
     sanitize_path,
+    sanitize_properties,
     scrub_dict,
     scrub_exception_data,
     scrub_list,
@@ -135,6 +156,11 @@ __all__ = [
     "CONFIG_FILE",
     "DEFAULTS",
     # Privacy
+    "bucket_count",
+    "bucket_duration_sec",
+    "bucket_size_mb",
+    "classify_app_category",
+    "sanitize_properties",
     "sanitize_path",
     "scrub_dict",
     "scrub_list",
@@ -149,6 +175,20 @@ __all__ = [
     "track_feature",
     "TelemetrySpan",
     # Events
+    "AppCategory",
+    "CommonsAction",
+    "DesktopEvent",
+    "RecordingPhase",
+    "Surface",
+    "WorkflowPhase",
+    "WrapEvent",
+    "trace_cli_command",
+    "track_cli_command",
+    "track_commons_event",
+    "track_desktop_event",
+    "track_recording_event",
+    "track_workflow_event",
+    "track_wrap_event",
     "TelemetryEvent",
     "EventCategory",
     "EventSeverity",

@@ -5,25 +5,109 @@
 [![PyPI version](https://img.shields.io/pypi/v/openadapt-telemetry.svg)](https://pypi.org/project/openadapt-telemetry/)
 [![Downloads](https://img.shields.io/pypi/dm/openadapt-telemetry.svg)](https://pypi.org/project/openadapt-telemetry/)
 
-Error reports and usage events for [OpenAdapt](https://github.com/OpenAdaptAI/OpenAdapt)
-packages. Data is filtered on the user's machine before it is sent, and
-`DO_NOT_TRACK=1` turns everything off.
+OpenAdapt Python packages use this SDK to count product events and report
+errors. Set `DO_NOT_TRACK=1` to turn off both. See [what leaves the device](#what-leaves-the-device)
+or the [event dictionary](docs/EVENTS.md) for the exact fields.
 
-- **If an OpenAdapt package you use depends on this one**, see
-  [what is sent](#what-is-sent) and [how to turn it off](#turn-it-off).
-  `pip show openadapt-telemetry` lists those packages under `Required-by`.
-- **If you build an OpenAdapt package**, the quick start below sends error
-  reports to your GlitchTip or Sentry project. Other Python projects can use it
-  for error reports the same way. Usage events go to OpenAdapt's PostHog project
-  unless `OPENADAPT_POSTHOG_PROJECT_API_KEY` names another.
+## Send a usage event
 
-## Quick start
+Install with `pip install openadapt-telemetry`. The typed helpers work without
+a Sentry account. For example, report the end of a recording with counts and
+an app category.
 
-Install the package and set the DSN, the URL with a key that GlitchTip or Sentry
-shows in your project's settings:
+```python
+from openadapt_telemetry import classify_app_category, track_recording_event
+
+track_recording_event(
+    "stopped",
+    duration_sec=42,
+    action_count=12,
+    app_category=classify_app_category("Microsoft Excel"),
+    privacy_scrub_enabled=True,
+    stop_reason="user",
+)
+```
+
+The event carries `spreadsheet`. The app name stays on the device. For a CLI,
+decorate the entry point with a fixed command name.
+
+```python
+from openadapt_telemetry import trace_cli_command
+
+@trace_cli_command("evals", "run")
+def main():
+    return 0
+```
+
+The decorator measures elapsed time and records the exit code. It recognizes
+switches such as `--json` and `--dry-run`. It discards option values and
+positional arguments.
+
+| Surface | Helper |
+| --- | --- |
+| CLI | `track_cli_command`, `trace_cli_command` |
+| Recorder | `track_recording_event` |
+| Desktop and Tray | `track_desktop_event` |
+| Replay and Flow | `track_workflow_event` |
+| Wrap SDK | `track_wrap_event` |
+| Commons, Evals, ML, and Cloud | `track_commons_event` |
+
+Call these helpers directly or as methods of `get_telemetry()`. The methods
+use the package, version, and surface you supply to `initialize()`, even if
+you omit the DSN. The standalone functions use their own surface defaults.
+
+The existing counter API also accepts the event names and properties in the
+dictionary.
+
+```python
+from openadapt_telemetry import capture_usage_event
+
+capture_usage_event("demo_recorded", properties={"steps": 12}, package_name="openadapt-capture")
+```
+
+`True` means the event entered a local queue. `False` means the SDK skipped
+it. A daemon thread sends batches of up to 50 to PostHog with a network
+timeout of at most three seconds. The process waits up to two seconds at
+normal exit. A full queue, a network error, or a forced exit can lose events.
+
+## Turn it off
+
+| Where | Setting |
+| --- | --- |
+| Environment | `DO_NOT_TRACK=1` (also `true`, `yes`, or `on`) |
+| Environment | `OPENADAPT_TELEMETRY_ENABLED=false` |
+| Nearest `pyproject.toml` at or above the working directory | `telemetry = false` under `[tool.openadapt]` |
+| `~/.config/openadapt/telemetry.json` | `{"enabled": false}` |
+
+The SDK rechecks these settings before delivery. You can also disable
+`feature_usage`, `error_tracking`, or `performance_tracking` separately in
+the JSON file. Usage events stay off in CI unless you enable them with
+`OPENADAPT_TELEMETRY_IN_CI=true` or `OPENADAPT_TELEMETRY_ENABLED=true`.
+
+## What leaves the device
+
+- **PostHog** receives fixed event names, categories, booleans, bounded
+  measurements, and environment details. The SDK asks PostHog to skip
+  person profiles and IP geolocation.
+- **GlitchTip or Sentry** receives error classes, fixed message labels, and
+  sampled timings only after you configure a DSN. The outgoing transport
+  drops message text, stack frames, URLs, request data, logs, and attachments.
+- **Both** receive a random install ID from `~/.openadapt/telemetry_id`, a
+  random process session ID, install age in days, and a first-run flag.
+  Automation failure signals use a separate request and a failure signature
+  without these identifiers.
+
+Screenshots, keystrokes, file paths, window titles, email addresses, IP
+addresses, and free text have no fields in the outgoing event schema.
+The receiving server can still see the source IP of a network connection.
+Install IDs let the receiver link events from the same installation.
+See the [data handling reference](docs/COMPLIANCE.md) for how the filters work.
+
+## Report errors
+
+Set the DSN from your GlitchTip or Sentry project settings.
 
 ```bash
-pip install openadapt-telemetry
 export OPENADAPT_TELEMETRY_DSN="https://<key>@app.glitchtip.com/<project-id>"
 ```
 
@@ -31,70 +115,25 @@ export OPENADAPT_TELEMETRY_DSN="https://<key>@app.glitchtip.com/<project-id>"
 from openadapt_telemetry import get_telemetry
 
 telemetry = get_telemetry()
-telemetry.initialize(package_name="mypackage", package_version="0.1.0")
+telemetry.initialize(package_name="openadapt-cli", package_version="0.1.0")
 
 try:
-    open("/Users/alice/notes.txt")
-except OSError as exc:
+    raise ValueError("alice@example.org")
+except ValueError as exc:
     telemetry.capture_exception(exc)
 ```
 
-GlitchTip receives
-`FileNotFoundError: [Errno 2] No such file or directory: '/Users/<user>/notes.txt'`
-with the file, function and line of each stack frame. Without a DSN, or after
-an opt-out, `initialize()` returns `False` and no error reports are sent.
+GlitchTip receives `ValueError: [REDACTED]`. The transport replaces the
+entire exception message, including messages without a recognizable email
+address. Without a DSN, `initialize()` returns `False` and skips error reporting.
 
-To see the filter without a DSN:
-
-```python
->>> from openadapt_telemetry import scrub_string
->>> scrub_string("Saved /Users/alice/notes.txt for alice@example.com")
-'Saved /Users/<user>/notes.txt for [REDACTED]'
-```
-
-## Turn it off
-
-Any one of these turns off both error reports and usage events:
-
-| Where | Setting |
-|-------|---------|
-| Environment | `DO_NOT_TRACK=1` (or `true`, `yes`, `on`) |
-| Environment | `OPENADAPT_TELEMETRY_ENABLED=false` |
-| The nearest `pyproject.toml` at or above the current directory, for everyone who works in that repository | `telemetry = false` under `[tool.openadapt]` |
-| `~/.config/openadapt/telemetry.json` | `{"enabled": false}` |
-
-`DO_NOT_TRACK` overrides everything else. `OPENADAPT_TELEMETRY_ENABLED=true`
-overrides the two files. Code can check the result with
-`openadapt_telemetry.is_telemetry_allowed()`. Usage events are also off in CI
-unless `OPENADAPT_TELEMETRY_IN_CI=true` or `OPENADAPT_TELEMETRY_ENABLED=true`.
-
-## What is sent
-
-| | Error reports | Usage events |
-|-|---------------|--------------|
-| Destination | The GlitchTip or Sentry project named by the DSN. With no DSN, nothing is sent. | OpenAdapt's PostHog project, unless `OPENADAPT_POSTHOG_PROJECT_API_KEY` names another one |
-| When | After `initialize()`: on `capture_exception` or `capture_message`, an uncaught exception, an `ERROR` log record, or a call to a function wrapped by a `track_*` decorator | When a package calls `capture_usage_event` |
-| Contents | Exception type and message; file, function and line of each stack frame; recent log lines and HTTP request URLs; timings; package, Python and OS versions; names and versions of installed Python packages; whether the run looks internal or CI | Event name; package and Python versions; OS name; a timestamp; a random install ID kept in `~/.openadapt/telemetry_distinct_id`; the properties the package passes |
-| Removed before sending | User names in home-directory paths; emails, phone, card and social security numbers, bearer tokens and long key-like strings; values under keys such as `password`, `token` or `email`; the host name; the command line; local variable values; source code lines; URL query strings | Properties under sensitive keys; the same patterns in property values. Strings are cut to 256 characters. |
-
-The exact filter rules are in
-[docs/COMPLIANCE.md](https://github.com/OpenAdaptAI/openadapt-telemetry/blob/main/docs/COMPLIANCE.md),
-along with `capture_automation_failure`, which reports an automation failure as
-fixed categories, a version, a count and an hour, with no free text.
-
-## Usage events
+You can inspect the property filter locally.
 
 ```python
-from openadapt_telemetry import capture_usage_event
-
-capture_usage_event("demo_recorded", properties={"steps": 12}, package_name="mypackage")
+>>> from openadapt_telemetry import sanitize_properties
+>>> sanitize_properties({"steps": 12, "source": "/home/alice/notes.txt"})
+{'steps': 12}
 ```
-
-A background thread sends the event with a 1-second timeout, so a slow or
-unreachable server doesn't block the caller. Events still queued when the
-process exits are dropped, so a script that exits right after the call may send
-nothing. The function returns `False` when telemetry is off or the queue is
-full.
 
 ## Decorators and spans
 
@@ -120,13 +159,13 @@ the `track_performance` transaction it runs in. Outside one, it sends nothing.
 
 ## Configuration
 
-Environment variables take precedence over `~/.config/openadapt/telemetry.json`,
-which takes precedence over the defaults.
+Environment variables override the JSON settings for the DSN, environment,
+and sample rates. File opt-outs still block delivery.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `DO_NOT_TRACK` | unset | `1`, `true`, `yes` or `on` turns off all telemetry |
-| `OPENADAPT_TELEMETRY_ENABLED` | unset (on) | `false` turns telemetry off; `true` overrides the opt-out files |
+| `OPENADAPT_TELEMETRY_ENABLED` | unset (on) | `false` turns telemetry off |
 | `OPENADAPT_TELEMETRY_DSN` | none | GlitchTip or Sentry DSN for error reports |
 | `OPENADAPT_TELEMETRY_ENVIRONMENT` | `production` | Environment name on error reports |
 | `OPENADAPT_TELEMETRY_SAMPLE_RATE` | `1.0` | Share of errors sent (0.0 to 1.0) |
@@ -134,13 +173,12 @@ which takes precedence over the defaults.
 | `OPENADAPT_TELEMETRY_IN_CI` | `false` | Send usage events from CI |
 | `OPENADAPT_POSTHOG_PROJECT_API_KEY` | OpenAdapt's project | PostHog project token (`phc_...`) for usage events |
 | `OPENADAPT_POSTHOG_HOST` | `https://us.i.posthog.com` | PostHog ingestion host |
-| `OPENADAPT_TELEMETRY_DISTINCT_ID` | random UUID | Install ID for usage events |
-| `OPENADAPT_TELEMETRY_TIMEOUT_SECONDS` | `1.0` | Network timeout for usage events |
+| `OPENADAPT_TELEMETRY_TIMEOUT_SECONDS` | `3.0` | Shorten the PostHog timeout in seconds |
 | `OPENADAPT_INTERNAL`, `OPENADAPT_DEV` | `false` | Tag error reports as internal |
 | `OPENADAPT_INTERNAL_FROM_GIT` | `false` | Tag error reports as internal when run from a git checkout |
 | `OPENADAPT_TELEMETRY_ANON_SALT` | random, saved in the config file | Key for hashing user IDs passed to `set_user` (32 characters or more) |
 
-The config file takes these keys:
+For example, this JSON file enables usage and errors and disables timing reports.
 
 ```json
 {
@@ -149,22 +187,10 @@ The config file takes these keys:
   "dsn": "https://<key>@app.glitchtip.com/<project-id>",
   "environment": "production",
   "sample_rate": 1.0,
-  "traces_sample_rate": 0.01
+  "traces_sample_rate": 0.01,
+  "performance_tracking": false
 }
 ```
-
-## Limits
-
-- The string filter matches patterns. It doesn't recognize names, addresses or
-  other free text, so an exception message such as `no record for Jane Doe` is
-  sent as written.
-- Paths are kept apart from the user name. Stack frames carry each file's full
-  path and HTTP breadcrumbs carry each URL's path, so a name or identifier in a
-  path (for example `/Users/<user>/clients/acme/app.py` or `/patients/123`) is
-  sent.
-- GlitchTip, Sentry and PostHog see the IP address of each connection, as any
-  web server does. The library doesn't put IP addresses in events and asks
-  PostHog not to look up location.
 
 ## Development
 

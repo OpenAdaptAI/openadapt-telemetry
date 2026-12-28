@@ -21,11 +21,10 @@ class CapturingTransport(Transport):
 
 @pytest.fixture
 def sentry_events():
-    """Route real Sentry clients to memory; return a reader for captured events.
+    """Inspect the local Sentry hooks by replacing the entire SDK transport.
 
-    ``sentry_events("event")`` returns error and message events and
-    ``sentry_events("transaction")`` returns transactions, as the server
-    would receive them.
+    These events precede the final network filter. test_sentry_transport.py
+    exercises that filter with the actual configured transport.
     """
     real_init = sentry_sdk.init
 
@@ -53,6 +52,9 @@ def sentry_events():
 @pytest.fixture(autouse=True)
 def isolated_home(tmp_path, monkeypatch):
     """Keep tests away from the real ~/.config/openadapt and ~/.openadapt files."""
+    monkeypatch.setattr(
+        "openadapt_telemetry.config.INSTALL_ID_FILE", tmp_path / "openadapt" / "telemetry_id"
+    )
     config_dir = tmp_path / "config" / "openadapt"
     monkeypatch.setattr("openadapt_telemetry.config.CONFIG_DIR", config_dir)
     monkeypatch.setattr("openadapt_telemetry.config.CONFIG_FILE", config_dir / "telemetry.json")
