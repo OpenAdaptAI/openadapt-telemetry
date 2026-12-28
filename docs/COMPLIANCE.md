@@ -5,100 +5,84 @@ This page is for operators, security reviewers and maintainers. The
 gives the rules the code applies, so a reviewer can check them against
 `src/openadapt_telemetry/`.
 
-## Opt-out rule
+## Opt-outs
 
-`config.is_telemetry_allowed()` decides whether anything is sent. Error
-reports, usage events and automation failure signals all call it. It applies
-these checks in order and stops at the first that decides:
+To disable telemetry for a machine, set `usage_stats = "off"` under
+`[privacy]` in the policy file. The setting applies even if `locked` is
+absent. An explicit enable in the environment cannot override it.
 
-1. `DO_NOT_TRACK` set to `1`, `true`, `yes` or `on` (any case): off.
-2. `OPENADAPT_TELEMETRY_ENABLED` set to a non-empty value: on for `1`, `true`,
-   `yes` or `on`, off for anything else.
-3. `telemetry = false` under `[tool.openadapt]` in the nearest `pyproject.toml`,
-   searching from the current directory upward: off. Only the nearest file is
-   read.
-4. `"enabled": false` (or the string `"false"`) in
-   `~/.config/openadapt/telemetry.json`: off.
-5. Otherwise: on.
+| Platform | Machine policy file |
+| --- | --- |
+| macOS | `/Library/Application Support/OpenAdapt/policy.toml` |
+| Linux | `/etc/openadapt/policy.toml` |
+| Windows | `%ProgramData%\OpenAdapt\policy.toml` |
 
-Usage events and failure signals have one more rule: in CI (detected from
-`CI`, `GITHUB_ACTIONS`, `GITLAB_CI` and other common variables) they stay off
-unless `OPENADAPT_TELEMETRY_IN_CI` or `OPENADAPT_TELEMETRY_ENABLED` is true.
-Error reports in CI are sent, tagged `ci` and `internal`.
+For tests, `OPENADAPT_POLICY_TOML` replaces the machine policy path and
+`OPENADAPT_CONFIG_TOML` replaces the user path, `~/.openadapt/config.toml`.
+The SDK skips missing files. An unreadable or malformed TOML file blocks
+collection when the SDK reaches that rule.
+
+`telemetry_status()`, `is_telemetry_allowed()`, and `collection_allowed()`
+use the same [priority order](../README.md#turn-it-off). When environment
+variables conflict, a disable wins. An explicit enable overrides project
+and user opt-outs and the CI default. Separate JSON settings can still
+disable individual channels. The SDK rechecks policy before delivery.
+Turning telemetry off cannot recall a request already in progress.
 
 ## Error reports
 
-Error reports use the Sentry SDK (2.15 or later) and go to the DSN in
-`OPENADAPT_TELEMETRY_DSN`, the config file, or the `dsn` argument of
-`initialize()`. There is no default DSN.
+The SDK uses Sentry 2.x when the application supplies a DSN. Initialization
+disables local variable and source collection, session reports, client
+reports, Spotlight, and trace propagation. The SDK refuses overrides for
+`send_default_pii` and `data_collection`.
 
-`TelemetryClient.initialize()` sets these SDK options:
+Two filters run at different points.
 
-| Option | Value |
-|--------|-------|
-| `send_default_pii` | SDK default (off). Passing it is refused with a warning. |
-| `release` | `<package_name>@<package_version>`. A caller can pass another value. Left unset, the SDK would send the commit hash of the git checkout the process runs in. |
-| `data_collection` | Not set. Passing it is refused with a warning, because newer SDKs let it override `send_default_pii`. |
-| `include_local_variables` | `False`. A caller can pass `True`, but the filter still removes local variables. |
-| `include_source_context` | `False`. A caller can pass `True`, but the filter still removes source lines. |
-| `before_send`, `before_send_transaction` | The privacy filter. A caller's own hook runs first and the filter runs last. |
+1. Sentry runs the caller’s hook, then `privacy.create_before_send_filter()`.
+   This local filter removes host names, argument lists, source lines, and
+   local variables. It masks home directory names and common secret patterns.
+   The public `scrub_*` helpers and this callback can retain path components
+   and free text. Never use their output as a network payload.
+2. Sentry adds envelope headers and attachments. The transport in
+   `_sentry.py` builds a fresh envelope from the allowed fields and hands
+   only that envelope to the destination, including a custom transport.
+   It drops request data, breadcrumbs, users, stack frames, arbitrary tags,
+   original messages, attachment bytes, profile items, and sampling headers.
+   If projection fails, it drops the event. The default HTTP worker checks
+   opt-outs again before sending.
 
-If the filter raises, the event is dropped.
-
-### What the filter does
-
-The filter (`privacy.create_before_send_filter()`) runs on every error,
-message and transaction event:
-
-| Event field | Treatment |
-|-------------|-----------|
-| `server_name` | Removed |
-| `message`, `logentry` message, formatted text and arguments | String scrub |
-| Exception messages | String scrub |
-| Stack frames (exceptions and threads) | Local variables (`vars`) and source lines (`pre_context`, `context_line`, `post_context`) removed. `filename` and `abs_path` lose the user name. File, function and line stay. |
-| Breadcrumbs | Message: string scrub. Data: `http.query` and `http.fragment` removed, then key and string scrub. |
-| `extra` | `sys.argv` removed, then key and string scrub |
-| `contexts` | Key and string scrub, except `trace_id`, `span_id`, `parent_span_id` and the sampling context in `contexts.trace` |
-| Transaction spans | Description: string scrub. Data: key and string scrub. Tags: tag rules. |
-| `tags` | Tag rules |
-| `request` | `query_string` and `cookies` removed. Headers and data: key and string scrub. |
-| `user` | Only `id` is kept, replaced by `anon:v2:` and the first 16 hex characters of an HMAC-SHA256 |
-
-**String scrub** (`privacy.scrub_string`) replaces the user name in
-`/Users/<name>/`, `/home/<name>/` and `C:\Users\<name>\` paths with `<user>`,
-then replaces these with `[REDACTED]`: email addresses, phone numbers, card
-numbers, social security numbers, `Bearer` tokens, alphanumeric strings of 32
-or more characters, and base64-like strings of 40 or more characters.
-
-**Key scrub** (`privacy.scrub_dict`) replaces the value with `[REDACTED]`
-when the key contains any entry of `privacy.PII_DENYLIST`, for example
-`password`, `token`, `secret`, `auth`, `cookie`, `session`, `email`, `phone`,
-`address`, `ssn` or `credit_card`.
-
-**Tag rules** keep the default tags (`package`, `package_version`,
-`python_version`, `os`, `os_version`, `ci`, `internal`), drop keys that are
-sensitive or don't match `^[a-zA-Z0-9._:-]{1,64}$`, keep at most 64 tags, and
-string-scrub each value and cut it to 256 characters.
+`set_user()` still stores an HMAC-based ID in the local Sentry scope. The
+transport omits the entire user record. Application hooks run locally and
+can see unfiltered data. Code that sends data independently of this SDK
+needs its own controls.
 
 ## Usage events
 
-`capture_usage_event()` posts this JSON to `<OPENADAPT_POSTHOG_HOST>/capture/`:
+`posthog.capture_event()` accepts the event names in `_schema.py`.
+`privacy.sanitize_properties()` builds a fresh dictionary from exact keys,
+finite string vocabularies, and bounded measurements. The SDK supplies
+environment fields and identifiers separately. The local queue retains
+limited legacy diagnostics for the three older counters. The HTTP serializer
+drops `source` and derives `distinct_id` from the install UUID or the failure
+signature. It never uses a caller’s ID or `OPENADAPT_TELEMETRY_DISTINCT_ID`.
 
-| Field | Value |
-|-------|-------|
-| `api_key` | PostHog project token. OpenAdapt's by default, or `OPENADAPT_POSTHOG_PROJECT_API_KEY`. |
-| `event` | Event name given by the caller |
-| `distinct_id` | Random UUID saved in `~/.openadapt/telemetry_distinct_id`, or `OPENADAPT_TELEMETRY_DISTINCT_ID` |
-| `properties` | `package`, `version`, `python_version`, `platform`, `timestamp` (Unix seconds), the caller's properties, and `$geoip_disable: true` |
+The worker sends separate batches for regular events and failure signals.
+It uses HTTPS and drops failed batches without retries. See
+[delivery and controls](EVENTS.md#delivery-and-controls) for queue and timeout limits.
 
-Caller properties keep `None`, numbers and booleans as they are. Other values
-become strings cut to 256 characters and get the string scrub. Properties
-under sensitive keys, and values that are fully redacted, are dropped.
+### Local inspection
 
-Events go into an in-memory queue of up to 2,048 events and a daemon thread
-sends them with a 1-second timeout (`OPENADAPT_TELEMETRY_TIMEOUT_SECONDS`).
-Network errors are ignored. Events still queued when the process exits are
-not sent.
+The worker saves the last 20 PostHog events it attempted to send in
+`~/.openadapt/telemetry_recent.jsonl`. Each line contains one filtered event.
+The request's `api_key` stays out of the file. The history can include
+install and session IDs and remains readable after an opt-out. It excludes
+Sentry reports. To clear it, delete the file.
+
+An interactive CLI can call `maybe_show_first_run_notice()` to explain
+collection and how to opt out. The SDK creates an empty marker at
+`~/.openadapt/telemetry_notice_shown` so later runs stay quiet. Both the
+marker and history file use mode `0600` on POSIX systems. Importing the SDK
+creates neither file.
 
 ## Automation failure signals
 
@@ -122,31 +106,18 @@ capture_automation_failure(AutomationFailureSignal(
 ))
 ```
 
-The event is `automation_failure_observed` with schema
-`openadapt.automation-failure-signal/v1`. It carries the base properties of a
-usage event (package, versions, platform and send time) and the signal's
-fields. Every signal field is an enum, except:
-
-- `runtime_version`: a release identifier such as `1.34.0`, or `unknown`
-- `model_calls`: an integer from 0 to 1,000,000
-- `external_network_calls`: `none`, `observed` or `unknown`
-- `occurred_at`: rounded down to the hour, in UTC
-
-The constructor rejects any other type or value, so application names, window
-titles, workflow or step IDs, typed text, screenshots, exception messages and
-URLs can't be attached. The `distinct_id` is `failure:` followed by a SHA-256
-of the categorical fields, not the install ID, so the event shows that a
-failure shape recurred but not which install reported it.
-
-The signal carries none of the run report, screenshots or other evidence;
-those stay wherever the caller keeps them. This package only sends the signal
-and has no way to act on one, so a signal can't approve or apply a repair.
+The `automation_failure_observed` event carries a signature derived from
+fixed categories. It also includes the runtime version, a bounded model
+call count, network activity category, and incident hour. The
+[event dictionary](EVENTS.md#automation-failure-signal) lists every field.
+The SDK groups reports by signature across installations. Screenshots,
+application names, and other evidence stay on the device.
 
 ## Internal usage
 
 Error reports carry an `internal` tag (`True` or `False`) so dashboards can
-separate OpenAdapt's own use from outside use. A run counts as internal when
-any of these holds:
+separate OpenAdapt's own use from outside use. The SDK checks for these signals.
+Any one marks the run as internal.
 
 - `OPENADAPT_INTERNAL` or `OPENADAPT_DEV` is true
 - a CI variable is set
@@ -156,8 +127,19 @@ any of these holds:
 
 ## Identifiers
 
-| Identifier | Where it comes from | Sent with |
-|------------|---------------------|-----------|
-| Install ID | Random UUID in `~/.openadapt/telemetry_distinct_id` | Usage events |
-| Anonymous user ID | HMAC-SHA256 of the value passed to `set_user()`, keyed with `OPENADAPT_TELEMETRY_ANON_SALT` or a random salt saved as `anon_salt` in the config file | Error reports, only when a package calls `set_user()` |
-| Failure signature | SHA-256 of a failure signal's categorical fields | Failure signals |
+When an enabled event first needs an ID, the SDK reads
+`~/.openadapt/telemetry_id`. It preserves both hyphenated UUID4 values and
+32-character lowercase hexadecimal IDs, including the file's modification
+time. If the ID is missing, the SDK can reuse `telemetry_distinct_id` or
+create a new UUID4. A read-only home gets an in-memory ID.
+
+To reset the ID, stop other OpenAdapt processes and call
+`openadapt_telemetry.delete_install_id()`. It clears the current process's
+cached install ID and removes `telemetry_id`, `telemetry_created_at`, and
+the legacy `telemetry_distinct_id` from `~/.openadapt/`. It leaves the
+collection setting, local event history, and previously sent reports intact.
+
+The install UUID links activity across runs. Each process has its own
+session UUID. Failure signals carry neither ID. Servers see the source IP
+of a connection even though events omit IP addresses. Disable telemetry
+where policy precludes such connections.

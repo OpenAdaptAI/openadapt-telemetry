@@ -9,16 +9,23 @@ from __future__ import annotations
 import os
 import platform
 import sys
+import time
 import warnings
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Literal, Optional, cast
 
 import sentry_sdk
+from sentry_sdk.integrations.stdlib import StdlibIntegration
 from sentry_sdk.types import Event, Hint
 
-from .config import TelemetryConfig, load_config
-from .privacy import anonymize_identifier, create_before_send_filter
+from ._schema import Surface
+from ._sentry import filtered_transport
+from .config import TelemetryConfig, collection_allowed, is_telemetry_allowed, load_config
+from .environment import PACKAGE_SURFACES
+from .events import UsageEvents
+from .privacy import anonymize_identifier, create_before_send_filter, sanitize_properties
 
+_Level = Literal["fatal", "critical", "error", "warning", "info", "debug"]
 BeforeSendFn = Callable[[Event, Hint], Optional[Event]]
 
 
@@ -108,7 +115,7 @@ def _compose_before_send(base: BeforeSendFn, extra: BeforeSendFn) -> BeforeSendF
     return composed
 
 
-class TelemetryClient:
+class TelemetryClient(UsageEvents):
     """Unified telemetry client for all OpenAdapt packages.
 
     This client wraps the Sentry SDK and provides:
@@ -162,7 +169,7 @@ class TelemetryClient:
     @property
     def enabled(self) -> bool:
         """Whether telemetry is enabled."""
-        return self._enabled
+        return self._enabled and is_telemetry_allowed()
 
     @property
     def internal(self) -> bool:
@@ -185,6 +192,7 @@ class TelemetryClient:
         package_name: str = "openadapt",
         package_version: str = "unknown",
         environment: Optional[str] = None,
+        surface: Surface | None = None,
         **kwargs: Any,
     ) -> bool:
         """Initialize the telemetry client with Sentry SDK.
@@ -198,6 +206,7 @@ class TelemetryClient:
             package_name: Name of the package initializing telemetry.
             package_version: Version of the package.
             environment: Environment name (production, staging, development).
+            surface: Override the package-derived surface for multi-surface apps.
             **kwargs: Additional arguments passed to sentry_sdk.init().
 
         Returns:
@@ -205,7 +214,12 @@ class TelemetryClient:
         """
         force = bool(kwargs.pop("force", False))
         if self._initialized and not force:
-            return True
+            return self.enabled
+        self._package_name = package_name
+        self._package_version = package_version
+        self._surface = surface or PACKAGE_SURFACES.get(package_name.replace("_", "-"))
+        if self._surface == "other" and surface is None:
+            self._surface = None
 
         # Load configuration
         self._config = load_config()
@@ -263,16 +277,24 @@ class TelemetryClient:
             # send_default_pii is left at the SDK default (off) rather than
             # passed, because newer SDKs deprecate the option. Callers cannot
             # override it (see _ENFORCED_SENTRY_OPTIONS).
-            # Local variable values and source lines can hold application data.
-            # The privacy filter drops them too; these options stop the SDK
-            # from collecting them in the first place.
-            "include_local_variables": False,
-            "include_source_context": False,
             **hooks,
         }
 
-        # Merge in any additional kwargs
+        # Transport filtering must run after the SDK has added attachments
+        # and sampling headers. Disable other transmission paths.
         sentry_kwargs.update(kwargs)
+        sentry_kwargs.update(
+            transport=filtered_transport(
+                kwargs.get("transport"), package_name, package_version, surface
+            ),
+            include_local_variables=False,
+            include_source_context=False,
+            auto_session_tracking=False,
+            send_client_reports=False,
+            disabled_integrations=[*(kwargs.get("disabled_integrations") or ()), StdlibIntegration],
+            trace_propagation_targets=[],
+            spotlight=False,
+        )
 
         sentry_sdk.init(**sentry_kwargs)
 
@@ -303,7 +325,9 @@ class TelemetryClient:
         Returns:
             The event ID if sent, None if telemetry is disabled.
         """
-        if not self._enabled or not self._initialized:
+        if not self._initialized or not self.enabled:
+            return None
+        if not collection_allowed("error_tracking"):
             return None
         return sentry_sdk.capture_exception(exception, **kwargs)
 
@@ -323,9 +347,11 @@ class TelemetryClient:
         Returns:
             The event ID if sent, None if telemetry is disabled.
         """
-        if not self._enabled or not self._initialized:
+        if not self._initialized or not self.enabled:
             return None
-        return sentry_sdk.capture_message(message, level=level, **kwargs)
+        if not collection_allowed("error_tracking"):
+            return None
+        return sentry_sdk.capture_message(message, level=cast(_Level, level), **kwargs)
 
     def capture_event(
         self,
@@ -341,10 +367,12 @@ class TelemetryClient:
         Returns:
             The event ID if sent, None if telemetry is disabled.
         """
-        if not self._enabled or not self._initialized:
+        if not self._initialized or not self.enabled:
             return None
 
-        properties = properties or {}
+        if not collection_allowed("feature_usage"):
+            return None
+        properties = sanitize_properties(properties)
 
         with sentry_sdk.new_scope() as scope:
             for key, value in properties.items():
@@ -367,7 +395,7 @@ class TelemetryClient:
             user_id: User identifier to hash before sending.
             **kwargs: Ignored. Additional user fields are dropped.
         """
-        if not self._enabled or not self._initialized:
+        if not self._initialized or not self.enabled:
             return
         _ = kwargs
         sentry_sdk.set_user({"id": anonymize_identifier(user_id)})
@@ -379,7 +407,7 @@ class TelemetryClient:
             key: Tag name.
             value: Tag value.
         """
-        if not self._enabled or not self._initialized:
+        if not self._initialized or not self.enabled:
             return
         sentry_sdk.set_tag(key, value)
 
@@ -390,7 +418,7 @@ class TelemetryClient:
             name: Context name.
             context: Context data dictionary.
         """
-        if not self._enabled or not self._initialized:
+        if not self._initialized or not self.enabled:
             return
         sentry_sdk.set_context(name, context)
 
@@ -409,7 +437,7 @@ class TelemetryClient:
             level: Log level.
             **kwargs: Additional breadcrumb data.
         """
-        if not self._enabled or not self._initialized:
+        if not self._initialized or not self.enabled:
             return
         sentry_sdk.add_breadcrumb(
             message=message,
@@ -424,9 +452,12 @@ class TelemetryClient:
         Args:
             timeout: Maximum time to wait in seconds.
         """
-        if not self._enabled or not self._initialized:
-            return
-        sentry_sdk.flush(timeout=timeout)
+        from .posthog import flush as flush_usage
+
+        start = time.monotonic()
+        flush_usage(timeout)
+        if self._initialized and self.enabled:
+            sentry_sdk.flush(timeout=max(0.0, timeout - (time.monotonic() - start)))
 
 
 # Convenience function for singleton access

@@ -1,218 +1,326 @@
-"""PostHog usage-event client for OpenAdapt packages.
-
-This module captures lightweight, privacy-safe usage counters (for example:
-`agent_run`, `action_executed`, `demo_recorded`) to PostHog ingestion.
-"""
+"""Bounded, best-effort PostHog delivery. No network I/O on the caller's thread."""
 
 from __future__ import annotations
 
+import atexit
 import json
+import math
 import os
-import platform
 import queue
+import re
+import sys
+import tempfile
 import threading
 import time
-import urllib.error
 import urllib.request
-import uuid
-from importlib import metadata
+from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-from .client import is_ci_environment
-from .config import is_telemetry_allowed
-from .privacy import scrub_dict
+from . import config
+from ._schema import USAGE_EVENTS, Surface
+from .config import cohort_properties, collection_allowed
+from .environment import environment_properties
+from .privacy import sanitize_properties, scrub_string
 
 DEFAULT_POSTHOG_HOST = "https://us.i.posthog.com"
 DEFAULT_POSTHOG_PROJECT_API_KEY = "phc_935iWKc6O7u6DCp2eFAmK5WmCwv35QXMa6LulTJ3uqh"
-DISTINCT_ID_FILE = Path.home() / ".openadapt" / "telemetry_distinct_id"
-MAX_STRING_LEN = 256
+DISTINCT_ID_FILE = config.OPENADAPT_DIR / "telemetry_distinct_id"
+RECENT_LIMIT = 20
+FIRST_RUN_NOTICE = (
+    "OpenAdapt collects anonymous usage counts (command names, OS, Python version, exit code) "
+    "to fix bugs and guide development.\n"
+    "No screenshots, typed text, file paths, window titles, or arguments are ever collected.\n"
+    "Inspect payloads: openadapt telemetry inspect | Disable: openadapt telemetry off "
+    "(or DO_NOT_TRACK=1)\n"
+    "Details: https://openadapt.ai/telemetry"
+)
 QUEUE_MAXSIZE = 2048
-
-_event_queue: queue.Queue[dict[str, Any]] | None = None
-_worker_started = False
+BATCH_SIZE = 50
+BATCH_INTERVAL = 0.05
+PRIVACY_DEFAULTS = {"$geoip_disable": True, "$process_person_profile": False}
+_Queue = queue.Queue[dict[str, Any] | threading.Event]
+_event_queue: _Queue | None = None
 _worker_lock = threading.Lock()
 
 
-def _is_truthy(raw: str | None) -> bool:
-    return str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
+def _can_send() -> bool:
+    return collection_allowed("feature_usage")
 
 
-def _usage_enabled() -> bool:
-    """Return True when usage events may be sent.
-
-    Uses the same opt-out rule as error reports (see
-    :func:`openadapt_telemetry.config.is_telemetry_allowed`). In addition, usage
-    events stay off in CI unless ``OPENADAPT_TELEMETRY_IN_CI`` or
-    ``OPENADAPT_TELEMETRY_ENABLED`` turns them on.
-    """
-    if not is_telemetry_allowed():
-        return False
-
-    if (
-        is_ci_environment()
-        and not _is_truthy(os.getenv("OPENADAPT_TELEMETRY_IN_CI"))
-        and not _is_truthy(os.getenv("OPENADAPT_TELEMETRY_ENABLED"))
-    ):
-        return False
-
-    return True
-
-
-def _posthog_host() -> str:
-    return os.getenv("OPENADAPT_POSTHOG_HOST", DEFAULT_POSTHOG_HOST).rstrip("/")
-
-
-def _posthog_project_api_key() -> str:
-    return os.getenv("OPENADAPT_POSTHOG_PROJECT_API_KEY", DEFAULT_POSTHOG_PROJECT_API_KEY)
-
-
-def _get_distinct_id() -> str:
-    env_id = os.getenv("OPENADAPT_TELEMETRY_DISTINCT_ID")
-    if env_id:
-        return env_id
-
+def maybe_show_first_run_notice(quiet: bool = False) -> None:
+    """Call from an interactive CLI after parsing options. Never print on import."""
+    if quiet or sys.stderr is None:
+        return
+    args = sys.argv[1:]
+    if "--quiet" in args or "--json" in args or args[:1] == ["telemetry"]:
+        return
     try:
-        if DISTINCT_ID_FILE.exists():
-            existing = DISTINCT_ID_FILE.read_text(encoding="utf-8").strip()
-            if existing:
-                return existing
-        DISTINCT_ID_FILE.parent.mkdir(parents=True, exist_ok=True)
-        generated = str(uuid.uuid4())
-        DISTINCT_ID_FILE.write_text(generated, encoding="utf-8")
-        return generated
-    except OSError:
-        return str(uuid.uuid4())
-
-
-def _normalize_value(value: Any) -> Any:
-    if value is None or isinstance(value, (int, float, bool)):
-        return value
-    return str(value)[:MAX_STRING_LEN]
-
-
-def _sanitize_properties(properties: dict[str, Any] | None) -> dict[str, Any]:
-    """Drop sensitive keys and scrub string values (emails, tokens, home paths)."""
-    if not properties:
-        return {}
-    normalized = {str(k): _normalize_value(v) for k, v in properties.items() if str(k).strip()}
-    redacted = scrub_dict(normalized, deep=True, scrub_values=True)
-    return {k: v for k, v in redacted.items() if v != "[REDACTED]"}
-
-
-def _package_version(package_name: str) -> str:
-    try:
-        return metadata.version(package_name)
-    except metadata.PackageNotFoundError:
-        return "unknown"
-
-
-def _base_properties(package_name: str) -> dict[str, Any]:
-    return {
-        "package": package_name,
-        "version": _package_version(package_name),
-        "python_version": platform.python_version(),
-        "platform": platform.system().lower(),
-        "timestamp": int(time.time()),
-    }
-
-
-def _queue_capture_payload(
-    *,
-    event: str,
-    distinct_id: str,
-    properties: dict[str, Any],
-) -> bool:
-    """Queue an already-bounded event payload.
-
-    This is deliberately private.  Public callers use :func:`capture_event`,
-    which supplies the installation pseudonym.  Closed-schema aggregate events
-    (for example automation failure signatures) may instead use a non-user
-    grouping key without exposing an installation or tenant identifier.
-    """
-    payload = {
-        "api_key": _posthog_project_api_key(),
-        "event": event,
-        "distinct_id": distinct_id,
-        # This client runs on end-user machines. Explicitly suppress PostHog's
-        # ingest-side IP geolocation for every event; callers cannot override
-        # the privacy boundary with a supplied property.
-        "properties": {**properties, "$geoip_disable": True},
-    }
-    try:
-        _ensure_worker().put_nowait(payload)
-        return True
-    except queue.Full:
-        return False
-
-
-def _send_payload(payload: dict[str, Any]) -> None:
-    timeout_seconds = float(os.getenv("OPENADAPT_TELEMETRY_TIMEOUT_SECONDS", "1.0"))
-    req = urllib.request.Request(
-        f"{_posthog_host()}/capture/",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "openadapt-telemetry-posthog/1",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds):
+        if not sys.stderr.isatty() or not _can_send():
             return
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        marker = config.OPENADAPT_DIR / "telemetry_notice_shown"
+        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Exclusive creation lets only one of two concurrent CLIs print the notice.
+        marker.touch(mode=0o600, exist_ok=False)
+        print(FIRST_RUN_NOTICE, file=sys.stderr)
+    except (OSError, ValueError):
         return
 
 
-def _worker_loop() -> None:
-    assert _event_queue is not None
+def inspect_recent_events(limit: int = 10) -> list[dict[str, Any]]:
+    """Read the last PostHog events in send order, even when collection is off."""
+    if limit <= 0:
+        return []
+    recent: deque[dict[str, Any]] = deque(maxlen=min(limit, RECENT_LIMIT))
+    try:
+        with (config.OPENADAPT_DIR / "telemetry_recent.jsonl").open("rb") as handle:
+            for line in handle:
+                try:
+                    event = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(event, dict):
+                    event.pop("api_key", None)
+                    recent.append(event)
+    except OSError:
+        return []
+    return list(recent)
+
+
+@contextmanager
+def _history_lock(directory: Path) -> Iterator[None]:
+    """Serialize writers across processes. The JSONL file itself gets replaced."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        flags = os.O_CREAT | os.O_RDWR | os.O_TEMPORARY
+        fd = os.open(directory / "telemetry_recent.lock", flags, 0o600)
+        with os.fdopen(fd, "r+b") as lock:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            yield
+    else:
+        import fcntl
+
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+
+def _record_recent_events(events: list[dict[str, Any]]) -> None:
+    """Save only wire events. The enclosing request contains the project key."""
+    path = config.OPENADAPT_DIR / "telemetry_recent.jsonl"
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with _history_lock(path.parent):
+            recent = inspect_recent_events(RECENT_LIMIT - len(events)) + events[-RECENT_LIMIT:]
+            # Publish a complete, private (0600) snapshot for concurrent readers.
+            temp = tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, delete=False
+            )
+            try:
+                with temp:
+                    for event in recent:
+                        temp.write(json.dumps(event, allow_nan=False) + "\n")
+                os.replace(temp.name, path)
+            finally:
+                Path(temp.name).unlink(missing_ok=True)
+    except (OSError, ValueError, RecursionError):
+        pass
+
+
+def _base_properties(package_name: str) -> dict[str, Any]:
+    """The aggregate failure path deliberately excludes cohorts."""
+    return environment_properties(package_name)
+
+
+def _queue_capture_payload(*, event: str, distinct_id: str, properties: dict[str, Any]) -> bool:
+    """Accept only SDK-built properties. Apply non-overridable routing settings last."""
+    try:
+        _ensure_worker().put_nowait(
+            {
+                "event": event,
+                "distinct_id": distinct_id,
+                "properties": {**properties, **PRIVACY_DEFAULTS},
+            }
+        )
+        return True
+    except Exception:
+        # Queue full or interpreter shutdown (including late atexit handlers).
+        return False
+
+
+def _wire_event(payload: dict[str, Any]) -> dict[str, Any]:
+    """Discard legacy local diagnostics and use only SDK-generated identifiers."""
+    props = payload["properties"].copy()
+    props.pop("source", None)
+    if payload["event"] == "automation_failure_observed":
+        distinct_id = "failure:" + props["failure_signature"]
+    else:
+        distinct_id = props["install_id"]
+    return {
+        "event": payload["event"],
+        "distinct_id": distinct_id,
+        "properties": {**props, **PRIVACY_DEFAULTS},
+    }
+
+
+def _timeout() -> float:
+    try:
+        value = float(os.getenv("OPENADAPT_TELEMETRY_TIMEOUT_SECONDS", "3"))
+        if math.isfinite(value) and 0 < value <= 3:
+            return value
+    except ValueError:
+        pass
+    return 3.0
+
+
+def _send_payload(batch: list[dict[str, Any]]) -> None:
+    """Make one HTTPS request. Recheck opt-outs after queueing, including at exit."""
+    host = os.getenv("OPENADAPT_POSTHOG_HOST", DEFAULT_POSTHOG_HOST).rstrip("/")
+    token = os.getenv(
+        "OPENADAPT_POSTHOG_PROJECT_API_KEY",
+        os.getenv("OPENADAPT_POSTHOG_KEY", DEFAULT_POSTHOG_PROJECT_API_KEY),
+    )
+    if not re.fullmatch(r"https://[a-zA-Z0-9.-]+[a-zA-Z](?::[0-9]{1,5})?", host):
+        return
+    if not re.fullmatch(r"phc_[a-zA-Z0-9_-]{1,124}", token):
+        return
+    events = [_wire_event(payload) for payload in batch]
+    body = {"api_key": token, "batch": events}
+    req = urllib.request.Request(
+        f"{host}/batch/",
+        data=json.dumps(body, allow_nan=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "openadapt-telemetry-posthog/2"},
+        method="POST",
+    )
+    if _can_send():
+        try:
+            with urllib.request.urlopen(req, timeout=_timeout()):
+                pass
+        finally:
+            _record_recent_events(events)
+
+
+def _worker_loop(pending: _Queue) -> None:
     while True:
-        payload = _event_queue.get()
-        _send_payload(payload)
-        _event_queue.task_done()
+        item = pending.get()
+        if isinstance(item, threading.Event):
+            item.set()
+            pending.task_done()
+            continue
+        batch = [item]
+        barrier = None
+        deadline = time.monotonic() + BATCH_INTERVAL
+        while len(batch) < BATCH_SIZE:
+            try:
+                item = pending.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if isinstance(item, threading.Event):
+                barrier = item
+                break
+            batch.append(item)
+        try:
+            # A failure signature must never share a request with install IDs.
+            usage: list[dict[str, Any]] = []
+            aggregate: list[dict[str, Any]] = []
+            for payload in batch:
+                group = aggregate if payload["event"] == "automation_failure_observed" else usage
+                group.append(payload)
+            for group in (usage, aggregate):
+                if group:
+                    try:
+                        _send_payload(group)
+                    except Exception:
+                        # Never retry a failing batch or kill the worker.
+                        pass
+        finally:
+            for _ in batch:
+                pending.task_done()
+            if barrier is not None:
+                barrier.set()
+                pending.task_done()
 
 
-def _ensure_worker() -> queue.Queue[dict[str, Any]]:
+def _ensure_worker() -> _Queue:
     global _event_queue
-    global _worker_started
-
     with _worker_lock:
         if _event_queue is None:
-            _event_queue = queue.Queue(maxsize=QUEUE_MAXSIZE)
-        if not _worker_started:
-            thread = threading.Thread(target=_worker_loop, daemon=True, name="oa-posthog")
+            pending = _Queue(maxsize=QUEUE_MAXSIZE)
+            thread = threading.Thread(
+                target=_worker_loop, args=(pending,), daemon=True, name="oa-posthog"
+            )
             thread.start()
-            _worker_started = True
-    return _event_queue
+            _event_queue = pending
+        return _event_queue
+
+
+def _after_fork() -> None:
+    global _event_queue, _worker_lock
+    _event_queue = None
+    _worker_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
+
+
+@atexit.register
+def flush(timeout: float = 2.0) -> None:
+    """Wait for earlier batches, including in-flight requests, for at most two seconds."""
+    pending = _event_queue
+    if pending is None:
+        return
+    try:
+        deadline = time.monotonic() + max(0.0, min(2.0, timeout))
+        barrier = threading.Event()
+        pending.put(barrier, timeout=max(0.0, deadline - time.monotonic()))
+        barrier.wait(max(0.0, deadline - time.monotonic()))
+    except Exception:
+        pass
 
 
 def capture_event(
     event: str,
     properties: dict[str, Any] | None = None,
     package_name: str = "openadapt",
+    *,
+    package_version: str | None = None,
+    surface: Surface | None = None,
 ) -> bool:
-    """Queue a usage event for PostHog ingestion.
-
-    Returns True when queued; False when disabled or dropped.
-    """
-    event_name = str(event or "").strip()
-    if not event_name or not _usage_enabled():
+    """Queue an allowlisted event. False means disabled, unsupported, or dropped."""
+    try:
+        if type(event) is not str or event not in USAGE_EVENTS or not _can_send():
+            return False
+        props = sanitize_properties(properties)
+        cohort = cohort_properties()
+        distinct_id = cohort["install_id"]
+        if event in ("agent_run", "action_executed", "demo_recorded"):
+            # Historical local queue consumers inspect these two fields. Neither
+            # the legacy override nor a source path is used to build the request.
+            legacy = os.getenv("OPENADAPT_TELEMETRY_DISTINCT_ID", "")
+            if re.fullmatch(r"[a-z][a-z_-]{0,31}", legacy):
+                distinct_id = legacy
+            source = properties.get("source") if type(properties) is dict else None
+            if type(source) is str and len(source) <= 128:
+                local_path = scrub_string(source)
+                if "<user>" in local_path and local_path != source:
+                    props["source"] = local_path
+        return _queue_capture_payload(
+            event=event,
+            distinct_id=distinct_id,
+            properties={
+                **props,
+                **environment_properties(package_name, package_version, surface),
+                **cohort,
+            },
+        )
+    except Exception:
         return False
 
-    return _queue_capture_payload(
-        event=event_name,
-        distinct_id=_get_distinct_id(),
-        properties={
-            **_base_properties(package_name),
-            **_sanitize_properties(properties),
-        },
-    )
 
-
-def capture_usage_event(
-    event: str,
-    properties: dict[str, Any] | None = None,
-    package_name: str = "openadapt",
-) -> bool:
-    """Alias for capture_event to make usage intent explicit."""
-    return capture_event(event=event, properties=properties, package_name=package_name)
+capture_usage_event = capture_event

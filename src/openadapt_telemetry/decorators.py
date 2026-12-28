@@ -9,12 +9,16 @@ This module provides decorators for easily adding telemetry to functions:
 from __future__ import annotations
 
 import functools
+import inspect
+import sys
 import time
-from typing import Any, Callable, Optional, TypeVar
+from typing import Any, Callable, Optional, TypeVar, overload
 
 import sentry_sdk
 
 from .client import get_telemetry
+from .events import track_cli_command
+from .privacy import safe_flag_names
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -79,8 +83,7 @@ def track_errors(
 
     Args:
         reraise: Whether to re-raise the exception after capturing.
-        capture_args: Whether to include function arguments in error context.
-            Warning: May expose sensitive data if enabled.
+        capture_args: Retained for compatibility. Arguments are never collected.
 
     Returns:
         Decorated function.
@@ -103,11 +106,6 @@ def track_errors(
                     scope = sentry_sdk.get_current_scope()
                     scope.set_tag("function", func.__name__)
                     scope.set_tag("module", func.__module__)
-
-                    if capture_args:
-                        # Warning: may expose sensitive data
-                        scope.set_extra("args", repr(args)[:500])
-                        scope.set_extra("kwargs", repr(kwargs)[:500])
 
                     telemetry.capture_exception(e)
 
@@ -162,7 +160,7 @@ def track_feature(
 
             # Optionally track result info
             if include_result and telemetry.enabled and telemetry.initialized:
-                result_info = {}
+                result_info: dict[str, Any] = {}
                 if result is not None:
                     result_info["result_type"] = type(result).__name__
                     if hasattr(result, "__len__"):
@@ -246,3 +244,66 @@ class TelemetrySpan:
         """Set data on the span."""
         if self._span is not None:
             self._span.set_data(key, value)
+
+
+@overload
+def trace_cli_command(command: F, subcommand: None = None) -> F: ...
+
+
+@overload
+def trace_cli_command(
+    command: str | None = None, subcommand: str | None = None
+) -> Callable[[F], F]: ...
+
+
+def trace_cli_command(
+    command: str | F | None = None, subcommand: str | None = None
+) -> Callable[[F], F] | F:
+    """Measure a sync or async CLI entry point. Only inspect known switches in sys.argv."""
+
+    def decorate(func: F) -> F:
+        name = command if type(command) is str else func.__name__
+
+        def report(start: float, result: Any, error: BaseException | None) -> None:
+            try:
+                code = result if type(result) is int else 0
+                if isinstance(error, SystemExit):
+                    code = error.code if type(error.code) is int else int(error.code is not None)
+                elif error is not None:
+                    code = 130 if isinstance(error, KeyboardInterrupt) else 1
+                track_cli_command(
+                    name,
+                    subcommand,
+                    flag_names=safe_flag_names(sys.argv[1:]),
+                    duration_ms=(time.perf_counter() - start) * 1000,
+                    exit_code=code,
+                    error_class=type(error).__name__ if error and code else None,
+                )
+            except Exception:
+                pass
+
+        @functools.wraps(func)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            start = time.perf_counter()
+            try:
+                result = func(*args, **kwargs)
+            except BaseException as exc:
+                report(start, None, exc)
+                raise
+            report(start, result, None)
+            return result
+
+        @functools.wraps(func)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            start = time.perf_counter()
+            try:
+                result = await func(*args, **kwargs)
+            except BaseException as exc:
+                report(start, None, exc)
+                raise
+            report(start, result, None)
+            return result
+
+        return async_wrapper if inspect.iscoroutinefunction(func) else wrapper  # type: ignore[return-value]
+
+    return decorate(command) if callable(command) else decorate

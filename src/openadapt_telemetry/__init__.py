@@ -6,8 +6,7 @@ using GlitchTip/Sentry SDK for error tracking and performance monitoring.
 Features:
 - Error reports to GlitchTip or Sentry, filtered before sending
 - Usage events to PostHog
-- One opt-out rule for both (DO_NOT_TRACK, OPENADAPT_TELEMETRY_ENABLED,
-  [tool.openadapt] in pyproject.toml, or the config file)
+- One policy for both, with the effective setting available from telemetry_status()
 - CI/dev mode detection for filtering internal usage
 - Decorators for tracking errors, performance, and features
 
@@ -50,6 +49,15 @@ Opt-out:
     export OPENADAPT_TELEMETRY_ENABLED=false
 """
 
+from openadapt_telemetry._schema import (
+    AppCategory,
+    CommonsAction,
+    DesktopEvent,
+    RecordingPhase,
+    Surface,
+    WorkflowPhase,
+    WrapEvent,
+)
 from openadapt_telemetry.client import (
     TelemetryClient,
     get_telemetry,
@@ -62,12 +70,15 @@ from openadapt_telemetry.config import (
     CONFIG_FILE,
     DEFAULTS,
     TelemetryConfig,
+    delete_install_id,
     is_telemetry_allowed,
     load_config,
     save_config,
+    telemetry_status,
 )
 from openadapt_telemetry.decorators import (
     TelemetrySpan,
+    trace_cli_command,
     track_errors,
     track_feature,
     track_performance,
@@ -76,11 +87,17 @@ from openadapt_telemetry.events import (
     EventCategory,
     EventSeverity,
     TelemetryEvent,
+    track_cli_command,
     track_command,
+    track_commons_event,
+    track_desktop_event,
     track_error,
     track_operation,
+    track_recording_event,
     track_shutdown,
     track_startup,
+    track_workflow_event,
+    track_wrap_event,
 )
 from openadapt_telemetry.failure_signals import (
     FAILURE_SIGNAL_EVENT,
@@ -103,12 +120,19 @@ from openadapt_telemetry.posthog import (
 )
 from openadapt_telemetry.posthog import (
     capture_usage_event,
+    inspect_recent_events,
+    maybe_show_first_run_notice,
 )
 from openadapt_telemetry.privacy import (
     PII_DENYLIST,
+    bucket_count,
+    bucket_duration_sec,
+    bucket_size_mb,
+    classify_app_category,
     create_before_send_filter,
     is_sensitive_key,
     sanitize_path,
+    sanitize_properties,
     scrub_dict,
     scrub_exception_data,
     scrub_list,
@@ -128,13 +152,20 @@ __all__ = [
     "is_running_from_executable",
     # Config
     "TelemetryConfig",
+    "delete_install_id",
     "is_telemetry_allowed",
     "load_config",
     "save_config",
+    "telemetry_status",
     "CONFIG_DIR",
     "CONFIG_FILE",
     "DEFAULTS",
     # Privacy
+    "bucket_count",
+    "bucket_duration_sec",
+    "bucket_size_mb",
+    "classify_app_category",
+    "sanitize_properties",
     "sanitize_path",
     "scrub_dict",
     "scrub_list",
@@ -149,6 +180,20 @@ __all__ = [
     "track_feature",
     "TelemetrySpan",
     # Events
+    "AppCategory",
+    "CommonsAction",
+    "DesktopEvent",
+    "RecordingPhase",
+    "Surface",
+    "WorkflowPhase",
+    "WrapEvent",
+    "trace_cli_command",
+    "track_cli_command",
+    "track_commons_event",
+    "track_desktop_event",
+    "track_recording_event",
+    "track_workflow_event",
+    "track_wrap_event",
     "TelemetryEvent",
     "EventCategory",
     "EventSeverity",
@@ -175,4 +220,6 @@ __all__ = [
     # PostHog usage events
     "capture_posthog_event",
     "capture_usage_event",
+    "inspect_recent_events",
+    "maybe_show_first_run_notice",
 ]

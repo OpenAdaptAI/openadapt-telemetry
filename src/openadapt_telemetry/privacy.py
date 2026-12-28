@@ -12,9 +12,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
+from bisect import bisect_right
 from functools import lru_cache
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, cast, get_args
 
+from ._schema import BOOL_FIELDS, COUNT_FIELDS, ENUMS, FLAGS, AppCategory, SizeBucket
 from .config import get_or_create_anon_salt
 
 # Sensitive field names that should have their values redacted
@@ -296,7 +298,7 @@ def scrub_dict(
     Returns:
         A new dictionary with sensitive data redacted.
     """
-    result = {}
+    result: dict[str, Any] = {}
 
     for key, value in data.items():
         if is_sensitive_key(key):
@@ -328,7 +330,7 @@ def scrub_list(data: List[Any], scrub_values: bool = False) -> List[Any]:
     Returns:
         A new list with sensitive data redacted.
     """
-    result = []
+    result: list[Any] = []
 
     for item in data:
         if isinstance(item, dict):
@@ -428,9 +430,9 @@ def create_before_send_filter():
     Returns:
         A function suitable for use as Sentry's before_send callback.
     """
-    from sentry_sdk.types import Event, Hint
+    from sentry_sdk.types import Hint
 
-    def before_send(event: Event, hint: Hint) -> Optional[Event]:
+    def before_send(event: dict[str, Any], hint: Hint) -> Optional[dict[str, Any]]:
         """Filter and sanitize events before sending to Sentry/GlitchTip."""
         try:
             # The host name often contains the user's name (for example
@@ -458,9 +460,7 @@ def create_before_send_filter():
                         breadcrumb["message"] = scrub_string(breadcrumb["message"])
                     if "data" in breadcrumb and isinstance(breadcrumb["data"], dict):
                         data = {
-                            k: v
-                            for k, v in breadcrumb["data"].items()
-                            if k not in URL_DETAIL_KEYS
+                            k: v for k, v in breadcrumb["data"].items() if k not in URL_DETAIL_KEYS
                         }
                         breadcrumb["data"] = scrub_dict(data, deep=True, scrub_values=True)
 
@@ -515,3 +515,136 @@ def create_before_send_filter():
             return None
 
     return before_send
+
+
+# Match product names locally. Never extract a title, a path component, or a domain.
+_APP_PATTERNS: dict[AppCategory, re.Pattern[str]] = {
+    cast(AppCategory, category): re.compile(r"(?<!\w)(?:" + names + r")(?!\w)")
+    for category, names in (
+        ("spreadsheet", r"excel|numbers|google sheets|libreoffice calc|soffice calc"),
+        ("erp_crm", r"sap|salesforce|dynamics(?: 365)?|netsuite|hubspot|odoo|oracle erp|workday"),
+        ("database", r"dbeaver|datagrip|pgadmin\d*|mysql workbench|tableplus|ssms|sqlitebrowser"),
+        (
+            "ide",
+            r"visual studio(?: code)?|vs ?code|code|pycharm|intellij(?: idea)?|xcode|"
+            r"sublime text|cursor|eclipse|webstorm|vim|neovim|android studio|jupyter",
+        ),
+        (
+            "document",
+            r"winword|word|google docs|pages|libreoffice writer|acrobat|notepad|"
+            r"textedit|powerpoint|keynote|notion",
+        ),
+        ("design", r"figma|sketch|photoshop|illustrator|indesign|canva|blender|gimp|inkscape"),
+        (
+            "terminal",
+            r"terminal|iterm2?|alacritty|powershell|cmd|windowsterminal|konsole|"
+            r"gnome-terminal|wezterm|kitty|warp|xterm",
+        ),
+        (
+            "communication",
+            r"slack|teams|ms-teams|zoom(?:\.us)?|discord|outlook|mail|"
+            r"thunderbird|messages|whatsapp|telegram",
+        ),
+        ("file_manager", r"finder|(?<!internet )explorer|nautilus|dolphin|thunar|files"),
+        (
+            "browser",
+            r"chrome|chromium|firefox|safari|edge|msedge|brave|opera|vivaldi|arc|"
+            r"iexplore|internet explorer|orion",
+        ),
+    )
+}
+
+
+def classify_app_category(raw_app_name: str) -> AppCategory:
+    """Reduce an app name to one of the documented categories, entirely on device."""
+    if type(raw_app_name) is str:
+        name = raw_app_name[:512].casefold()
+        if name in ENUMS["app_category"]:
+            return cast(AppCategory, name)
+        for category, pattern in _APP_PATTERNS.items():
+            if pattern.search(name):
+                return category
+    return "other"
+
+
+def _bucket(value: float, bounds: tuple[int, ...], labels: tuple[str, ...]) -> str:
+    if type(value) not in (int, float) or not 0 <= value < float("inf"):
+        return "unknown"
+    return labels[bisect_right(bounds, value)]
+
+
+def bucket_duration_sec(seconds: float) -> str:
+    """Group a nonnegative number of seconds by elapsed time."""
+    return _bucket(
+        seconds, (1, 10, 60, 300, 1800), ("<1", "1-9", "10-59", "60-299", "300-1799", "1800+")
+    )
+
+
+def bucket_count(count: int) -> str:
+    """Keep zero distinct from small positive counts."""
+    if type(count) is not int:
+        return "unknown"
+    return _bucket(count, (1, 10, 100, 1000), ("0", "1-9", "10-99", "100-999", "1000+"))
+
+
+def bucket_size_mb(size_mb: float) -> SizeBucket:
+    """Group file sizes in megabytes."""
+    return cast(SizeBucket, _bucket(size_mb, (1, 10, 100, 1000), get_args(SizeBucket)))
+
+
+def safe_flag_names(args: object) -> list[str]:
+    """Keep only known switches before the end-of-options marker."""
+    if type(args) is not list and type(args) is not tuple:
+        return []
+    flags: list[str] = []
+    for arg in args:
+        if type(arg) is not str:
+            continue
+        if arg == "--":
+            break
+        name = arg.partition("=")[0]
+        if name in FLAGS and name not in flags:
+            flags.append(name)
+    return flags
+
+
+def sanitize_properties(props: dict[str, Any] | None) -> dict[str, Any]:
+    """Build fresh, flat usage properties from a closed vocabulary.
+
+    Never stringify objects or recurse into arbitrary containers. No free-form
+    key or string is accepted, even when it looks like a valid identifier.
+    Environment and routing fields are supplied separately by the SDK.
+    """
+    if type(props) is not dict:
+        return {}
+    clean: dict[str, Any] = {}
+    for key, value in props.items():
+        if type(key) is not str or len(key) > 128:
+            continue
+        if key == "flag_names":
+            clean[key] = safe_flag_names(value)
+        elif key in ENUMS:
+            if type(value) is str and len(value) <= 128 and value in ENUMS[key]:
+                clean[key] = value
+        elif key in BOOL_FIELDS:
+            if type(value) is bool:
+                clean[key] = value
+        elif key in COUNT_FIELDS:
+            if type(value) is int and 0 <= value <= 1_000_000:
+                clean[key] = value
+        elif key == "exit_code":
+            if type(value) is int and -255 <= value <= 255:
+                clean[key] = value
+        elif key in (
+            "duration_ms",
+            "latency_ms",
+            "duration_sec",
+            "uptime_seconds",
+            "drop_frame_pct",
+        ):
+            limit = (
+                100 if key == "drop_frame_pct" else 86_400_000 if key.endswith("_ms") else 86_400
+            )
+            if type(value) in (int, float) and 0 <= value <= limit:
+                clean[key] = round(value, 2)
+    return clean

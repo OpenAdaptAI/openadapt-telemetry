@@ -21,7 +21,8 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
-from .posthog import _base_properties, _queue_capture_payload, _usage_enabled
+from .environment import safe_version
+from .posthog import _base_properties, _can_send, _queue_capture_payload
 
 FAILURE_SIGNAL_SCHEMA = "openadapt.automation-failure-signal/v1"
 FAILURE_SIGNAL_EVENT = "automation_failure_observed"
@@ -198,9 +199,13 @@ class AutomationFailureSignal:
                 raise TypeError(f"{name} must be a {enum_type.__name__}")
         if self.runtime_version != "unknown" and not _RELEASE_RE.fullmatch(self.runtime_version):
             raise ValueError("runtime_version must be a bounded release identifier")
-        if not isinstance(self.model_calls, int) or not 0 <= self.model_calls <= 1_000_000:
+        if type(self.model_calls) is not int or not 0 <= self.model_calls <= 1_000_000:
             raise ValueError("model_calls must be a bounded non-negative integer")
-        if self.external_network_calls not in {"none", "observed", "unknown"}:
+        if type(self.external_network_calls) is not str or self.external_network_calls not in {
+            "none",
+            "observed",
+            "unknown",
+        }:
             raise ValueError("external_network_calls must be none, observed, or unknown")
         if self.occurred_at:
             parsed = datetime.fromisoformat(self.occurred_at.replace("Z", "+00:00"))
@@ -261,15 +266,19 @@ def capture_automation_failure(
     supports recurrence counts but cannot be used to reconstruct who observed
     it.  No raw evidence is accepted by this API.
     """
-    if not isinstance(signal, AutomationFailureSignal):
+    if type(signal) is not AutomationFailureSignal:
         raise TypeError("signal must be an AutomationFailureSignal")
-    if not _usage_enabled():
+    try:
+        if not _can_send():
+            return False
+        return _queue_capture_payload(
+            event=FAILURE_SIGNAL_EVENT,
+            distinct_id=f"failure:{signal.failure_signature}",
+            properties={
+                **_base_properties("openadapt-flow"),
+                **signal.to_envelope(),
+                "runtime_version": safe_version(signal.runtime_version),
+            },
+        )
+    except Exception:
         return False
-    return _queue_capture_payload(
-        event=FAILURE_SIGNAL_EVENT,
-        distinct_id=f"failure:{signal.failure_signature}",
-        properties={
-            **_base_properties("openadapt-flow"),
-            **signal.to_envelope(),
-        },
-    )

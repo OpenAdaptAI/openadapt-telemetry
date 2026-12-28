@@ -21,11 +21,10 @@ class CapturingTransport(Transport):
 
 @pytest.fixture
 def sentry_events():
-    """Route real Sentry clients to memory; return a reader for captured events.
+    """Inspect the local Sentry hooks by replacing the entire SDK transport.
 
-    ``sentry_events("event")`` returns error and message events and
-    ``sentry_events("transaction")`` returns transactions, as the server
-    would receive them.
+    These events precede the final network filter. test_sentry_transport.py
+    exercises that filter with the actual configured transport.
     """
     real_init = sentry_sdk.init
 
@@ -50,15 +49,43 @@ def sentry_events():
     TelemetryClient.reset_instance()
 
 
+TELEMETRY_ENV = (
+    "DO_NOT_TRACK",
+    "OPENADAPT_TELEMETRY",
+    "OPENADAPT_CONFIG_TOML",
+    "OPENADAPT_TELEMETRY_ENABLED",
+    "OPENADAPT_TELEMETRY_IN_CI",
+    "CI",
+    "CONTINUOUS_INTEGRATION",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "JENKINS_URL",
+    "TRAVIS",
+    "CIRCLECI",
+    "BUILDKITE",
+    "AZURE_PIPELINES",
+    "TF_BUILD",
+    "CODEBUILD_BUILD_ID",
+    "TEAMCITY_VERSION",
+    "BITBUCKET_BUILD_NUMBER",
+)
+
+
 @pytest.fixture(autouse=True)
 def isolated_home(tmp_path, monkeypatch):
     """Keep tests away from the real ~/.config/openadapt and ~/.openadapt files."""
+    for name in TELEMETRY_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OPENADAPT_POLICY_TOML", str(tmp_path / "policy.toml"))
+    state_dir = tmp_path / ".openadapt"
+    monkeypatch.setattr("openadapt_telemetry.config.OPENADAPT_DIR", state_dir)
+    monkeypatch.setattr("openadapt_telemetry.config.INSTALL_ID_FILE", state_dir / "telemetry_id")
     config_dir = tmp_path / "config" / "openadapt"
     monkeypatch.setattr("openadapt_telemetry.config.CONFIG_DIR", config_dir)
     monkeypatch.setattr("openadapt_telemetry.config.CONFIG_FILE", config_dir / "telemetry.json")
     monkeypatch.setattr(
         "openadapt_telemetry.posthog.DISTINCT_ID_FILE",
-        tmp_path / "openadapt" / "telemetry_distinct_id",
+        state_dir / "telemetry_distinct_id",
     )
 
 
